@@ -1,4 +1,4 @@
-This library contains tables and algorithms derived from libwebp
+This library contains tables, algorithms and tests derived from libwebp
 (https://chromium.googlesource.com/webm/libwebp), which has this license:
 
 Copyright (c) 2010, Google Inc. All rights reserved.

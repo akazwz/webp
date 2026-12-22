@@ -36,10 +36,9 @@ func Decode(data []byte) ([]uint32, Config, error) {
 	if err != nil {
 		return nil, c, err
 	}
+	// The header also tells whether there is transparency, but that must not
+	// influence decoding.
 	pix, err := DecodeRaw(data[headerSize:], c.Width, c.Height)
-	if err == nil && !c.Alpha {
-		dsp.MakeOpaque(pix)
-	}
 	return pix, c, err
 }
 

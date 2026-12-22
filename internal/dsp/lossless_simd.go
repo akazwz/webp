@@ -138,13 +138,3 @@ func storeRGBASIMD(dst []byte, pix []uint32) int {
 	}
 	return n
 }
-
-func makeOpaqueSIMD(pix []uint32) int {
-	alpha := archsimd.BroadcastUint32x4(0xff000000)
-	n := len(pix) &^ 3
-	for i := 0; i+4 <= n; i += 4 {
-		q := (*[4]uint32)(pix[i:])
-		archsimd.LoadUint32x4Array(q).Or(alpha).StoreArray(q)
-	}
-	return n
-}

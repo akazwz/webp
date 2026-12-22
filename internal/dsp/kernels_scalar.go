@@ -30,4 +30,3 @@ func addScaledSIMD(pix []uint32, greenToRed, greenToBlue, redToBlue int8) int {
 	panic("dsp: no SIMD")
 }
 func storeRGBASIMD(dst []byte, pix []uint32) int { panic("dsp: no SIMD") }
-func makeOpaqueSIMD(pix []uint32) int            { panic("dsp: no SIMD") }

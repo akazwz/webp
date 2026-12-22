@@ -186,7 +186,7 @@ func TestAnimationSamples(t *testing.T) {
 		want  []uint32
 	}{
 		{"animation-gif", 0, []uint32{0xda925018, 0x50c68afc, 0xd2ac6730, 0xa82305ba, 0x834caa4f}},
-		{"animation-mixed", 7, []uint32{0x09edc050, 0x6f11bd7d, 0x8485900c, 0xac3914b4, 0xda912de8, 0x249be6da, 0x1403a1ee}},
+		{"animation-mixed", 7, []uint32{0x09edc050, 0x3bac6233, 0x1f3b51ba, 0x2534b1d7, 0x90ef1292, 0x51a5fc1f, 0x5e7d9e94}},
 	} {
 		data, err := os.ReadFile("testdata/" + c.name + ".webp")
 		if err != nil {
@@ -204,14 +204,15 @@ func TestAnimationSamples(t *testing.T) {
 	}
 }
 
+// TestBlend expects the rounding of libwebp.
 func TestBlend(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct{ dst, src, want [4]byte }{
 		{[4]byte{1, 2, 3, 255}, [4]byte{9, 9, 9, 0}, [4]byte{1, 2, 3, 255}},
 		{[4]byte{1, 2, 3, 255}, [4]byte{9, 8, 7, 255}, [4]byte{9, 8, 7, 255}},
-		{[4]byte{}, [4]byte{9, 8, 7, 100}, [4]byte{9, 8, 7, 100}},
-		{[4]byte{0, 100, 200, 255}, [4]byte{255, 100, 0, 51}, [4]byte{51, 100, 160, 255}},
-		{[4]byte{0, 100, 200, 128}, [4]byte{200, 100, 0, 128}, [4]byte{134, 100, 66, 192}},
+		{[4]byte{}, [4]byte{9, 8, 7, 100}, [4]byte{8, 7, 6, 100}},
+		{[4]byte{0, 100, 200, 255}, [4]byte{255, 100, 0, 51}, [4]byte{50, 99, 159, 255}},
+		{[4]byte{0, 100, 200, 128}, [4]byte{200, 100, 0, 128}, [4]byte{133, 99, 66, 192}},
 	} {
 		if got := c.dst; true {
 			blend(got[:], c.src[:])

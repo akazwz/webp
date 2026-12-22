@@ -137,6 +137,10 @@ func decodeAlpha(data []byte, width, height int) ([]byte, error) {
 	}
 	header := data[0]
 	data = data[1:]
+	// Like libwebp, reject unknown preprocessing and the reserved bits.
+	if header>>4 > 1 {
+		return nil, FormatError("unknown alpha format")
+	}
 	alpha := make([]byte, width*height)
 	switch header & 3 {
 	case 0:

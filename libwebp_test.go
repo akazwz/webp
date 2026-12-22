@@ -11,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/akazwz/webp/internal/testimage"
-	"github.com/akazwz/webp/internal/vp8"
 )
 
 // TestAgainstLibwebp checks that dwebp decodes what Encode writes, and that
@@ -37,7 +36,9 @@ func TestAgainstLibwebp(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			compareWithDwebp(t, dwebp, data)
+			if ok, err := compareWithDwebp(dwebp, t.TempDir(), data); !ok || err != nil {
+				t.Error(ok, err)
+			}
 		})
 	}
 	for i, m := range []image.Image{
@@ -49,60 +50,12 @@ func TestAgainstLibwebp(t *testing.T) {
 				o.Compression = level
 				t.Run(fmt.Sprintf("image%d/level%d/quality%d", i, level, o.Quality), func(t *testing.T) {
 					t.Parallel()
-					compareWithDwebp(t, dwebp, encode(t, m, &o))
+					if ok, err := compareWithDwebp(dwebp, t.TempDir(), encode(t, m, &o)); !ok || err != nil {
+						t.Error(ok, err)
+					}
 				})
 			}
 		}
-	}
-}
-
-func compareWithDwebp(t *testing.T, dwebp string, data []byte) {
-	c, err := readFile(bytes.NewReader(data), readFirst)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f := &c.frames[0]
-	format, got := "-yuv", []byte(nil)
-	if f.lossless {
-		format, got = "-pam", decode(t, data).(*image.NRGBA).Pix
-	} else {
-		p, err := vp8.Decode(f.data)
-		if err != nil {
-			t.Fatal(err)
-		}
-		crop := func(plane []byte, stride, w, h int) {
-			for y := range h {
-				got = append(got, plane[y*stride:][:w]...)
-			}
-		}
-		crop(p.Y, p.Stride(), p.Width, p.Height)
-		crop(p.U, p.Stride()/2, (p.Width+1)/2, (p.Height+1)/2)
-		crop(p.V, p.Stride()/2, (p.Width+1)/2, (p.Height+1)/2)
-		if f.alpha != nil {
-			alpha, err := decodeAlpha(f.alpha, p.Width, p.Height)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got = append(got, alpha...)
-		}
-	}
-	dir := t.TempDir()
-	in, out := filepath.Join(dir, "in.webp"), filepath.Join(dir, "out")
-	if err := os.WriteFile(in, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if msg, err := exec.Command(dwebp, in, format, "-o", out).CombinedOutput(); err != nil {
-		t.Fatalf("dwebp: %v\n%s", err, msg)
-	}
-	want, err := os.ReadFile(out)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if f.lossless { // skip the header
-		want = want[max(len(want)-len(got), 0):]
-	}
-	if !bytes.HasPrefix(want, got) {
-		t.Error("dwebp decodes something else")
 	}
 }
 

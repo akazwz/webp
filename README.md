@@ -41,13 +41,17 @@ err = webp.EncodeAll(w, &webp.Animation{Images: images, Delay: delays}, nil)
 
 ```sh
 mise install
+mise run reference             # build libwebp's decoders and fetch its test files (needs a C compiler)
 mise run check                 # lint and test on all targets
+mise run stress                # compare many more random and damaged images with libwebp
 mise run bench                 # speed of this library
 mise run compare [images...]   # size, quality and speed next to libwebp; also takes GIF animations
 mise run fuzz
 ```
 
-Plain `go test ./...` works too. It skips the tests against libwebp if `dwebp` is not installed.
+Plain `go test ./...` works too. It skips the tests that need libwebp.
+
+The decoder gives the same results as libwebp, sample by sample. The tests check this for the files libwebp is tested with, for random images and animations, and for damaged files, which both also have to reject alike.
 
 ## Acknowledgements
 

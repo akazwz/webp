@@ -58,7 +58,7 @@ func DecodeAll(r io.Reader) (*Animation, error) {
 			m = image.NewNRGBA(c.m.Rect)
 			copy(m.Pix, c.m.Pix)
 			if d.dispose {
-				c.clear(d.rect())
+				c.dispose(d)
 			}
 		}
 		a.Images = append(a.Images, m)
@@ -82,10 +82,16 @@ func (f *frame) decode() (*image.NRGBA, error) {
 
 // A canvas is what an animation shows. It starts out transparent. The format
 // has a background color too, but viewers ignore it, as it advises.
-type canvas struct{ m *image.NRGBA }
+type canvas struct {
+	m *image.NRGBA
+	// Nothing is drawn within this area. Where libwebp knows that, it copies
+	// pixels, as blending may round their colors.
+	blank image.Rectangle
+}
 
 func newCanvas(width, height int) canvas {
-	return canvas{image.NewNRGBA(image.Rect(0, 0, width, height))}
+	m := image.NewNRGBA(image.Rect(0, 0, width, height))
+	return canvas{m, m.Rect}
 }
 
 func (c canvas) clear(r image.Rectangle) {
@@ -94,39 +100,55 @@ func (c canvas) clear(r image.Rectangle) {
 	}
 }
 
-func (c canvas) draw(f *frame) error {
+// dispose clears the area of the frame that was drawn last.
+func (c *canvas) dispose(f *frame) {
+	c.clear(f.rect())
+	if c.blank != c.m.Rect {
+		c.blank = f.rect()
+	}
+}
+
+func (c *canvas) draw(f *frame) error {
 	m, err := f.decode()
 	if err != nil {
 		return err
 	}
+	blank := c.blank.Intersect(f.rect()).Sub(image.Pt(f.x, f.y))
+	if f.overwrite {
+		blank = m.Rect
+	}
 	for y := range f.height {
-		src, dst := m.Pix[y*m.Stride:][:4*f.width], c.m.Pix[c.m.PixOffset(f.x, f.y+y):]
-		if f.overwrite {
-			copy(dst, src)
-		} else {
-			blend(dst, src)
+		src, dst := m.Pix[y*m.Stride:][:4*f.width], c.m.Pix[c.m.PixOffset(f.x, f.y+y):][:4*f.width]
+		x0, x1 := 0, 0
+		if y >= blank.Min.Y && y < blank.Max.Y {
+			x0, x1 = 4*blank.Min.X, 4*blank.Max.X
 		}
+		blend(dst[:x0], src[:x0])
+		copy(dst[x0:x1], src[x0:x1])
+		blend(dst[x1:], src[x1:])
+	}
+	if !f.dispose {
+		c.blank = image.Rectangle{}
 	}
 	return nil
 }
 
-// blend draws pixels over others.
+// blend draws pixels over others. It rounds like libwebp.
 func blend(dst, src []byte) {
 	dst = dst[:len(src)]
 	for i := 0; i+4 <= len(src); i += 4 {
 		s, d := src[i:i+4:i+4], dst[i:i+4:i+4]
-		switch {
-		case s[3] == 255 || d[3] == 0:
+		switch a := uint32(s[3]); a {
+		case 255:
 			copy(d, s)
-		case s[3] != 0:
-			// Weights are scaled by 255.
-			ws := uint32(s[3]) * 255
-			wd := uint32(d[3]) * (255 - uint32(s[3]))
-			w := ws + wd
+		case 0:
+		default:
+			below := uint32(d[3]) * (256 - a) >> 8
+			scale := 1 << 24 / (a + below)
 			for k := range 3 {
-				d[k] = byte((uint32(s[k])*ws + uint32(d[k])*wd + w/2) / w)
+				d[k] = byte((uint32(s[k])*a + uint32(d[k])*below) * scale >> 24)
 			}
-			d[3] = byte((w + 127) / 255)
+			d[3] = byte(a + below)
 		}
 	}
 }

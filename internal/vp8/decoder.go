@@ -14,13 +14,18 @@ var (
 
 const headerSize = 10
 
-// DecodeConfig returns the dimensions of a frame.
-func DecodeConfig(data []byte) (width, height int, err error) {
+// DecodeConfig returns the dimensions of a frame of the given size, of which it
+// needs only the first ten bytes.
+func DecodeConfig(data []byte, size int64) (width, height int, err error) {
 	if len(data) < headerSize {
 		return 0, 0, errTruncated
 	}
-	if data[0]&1 != 0 || data[0]>>1&7 > 3 || data[3] != 0x9d || data[4] != 0x01 || data[5] != 0x2a {
+	// It must be a key frame of a known version that is to be shown.
+	if data[0]&1 != 0 || data[0]>>1&7 > 3 || data[0]>>4&1 == 0 || data[3] != 0x9d || data[4] != 0x01 || data[5] != 0x2a {
 		return 0, 0, errFormat
+	}
+	if int64(firstPartition(data)) >= size {
+		return 0, 0, errTruncated
 	}
 	// The upper two bits are a scale for display, which WebP ignores.
 	width = (int(data[6]) | int(data[7])<<8) & 0x3fff
@@ -30,6 +35,9 @@ func DecodeConfig(data []byte) (width, height int, err error) {
 	}
 	return width, height, nil
 }
+
+// firstPartition returns the size of the first partition.
+func firstPartition(data []byte) int { return int(data[0])>>5 | int(data[1])<<3 | int(data[2])<<11 }
 
 type decoder struct {
 	pic        *Picture
@@ -73,16 +81,19 @@ type decodedMB struct {
 
 // Decode decodes a frame.
 func Decode(data []byte) (*Picture, error) {
-	width, height, err := DecodeConfig(data)
+	width, height, err := DecodeConfig(data, int64(len(data)))
 	if err != nil {
 		return nil, err
 	}
-	first := int(data[0])>>5 | int(data[1])<<3 | int(data[2])<<11
+	first := firstPartition(data)
 	data = data[headerSize:]
-	if first > len(data) {
+	if first >= len(data) {
 		return nil, errTruncated
 	}
 	d := &decoder{r: newBoolReader(data[:first])}
+	if !d.r.valid() {
+		return nil, errFormat
+	}
 	if err := d.header(data[first:]); err != nil {
 		return nil, err
 	}
@@ -118,7 +129,7 @@ func (d *decoder) header(rest []byte) error {
 	r.uint(1) // color space
 	r.uint(1) // clamping is always done
 	var segQuant, segFilter [4]int
-	absolute := false
+	absolute := true // in libwebp, segments without values have zeros
 	d.useSegments = r.flag()
 	if d.useSegments {
 		d.updateMap = r.flag()
@@ -171,7 +182,13 @@ func (d *decoder) header(rest []byte) error {
 			s := rest[3*i:]
 			n = min(n, int(s[0])|int(s[1])<<8|int(s[2])<<16)
 		}
+		if i == d.numParts-1 && n == 0 {
+			return errTruncated
+		}
 		d.partitions[i] = newBoolReader(data[:n])
+		if !d.partitions[i].valid() {
+			return errFormat
+		}
 		data = data[n:]
 	}
 
@@ -285,7 +302,7 @@ var modeTree = [9][2]int8{
 }
 
 func readMode4(r *boolReader, p *[9]uint8) uint8 {
-	value, avail, size := r.value, r.n, r.size
+	value, avail, size, last := r.value, r.n, r.size, 0
 	node := int8(0)
 	for node >= 0 {
 		if avail < 0 {
@@ -304,12 +321,12 @@ func readMode4(r *boolReader, p *[9]uint8) uint8 {
 			size -= split
 			node = next[1]
 		}
-		shift := bits.LeadingZeros8(uint8(size))
-		size <<= uint(shift)
-		value <<= uint(shift)
-		avail -= shift
+		last = bits.LeadingZeros8(uint8(size))
+		size <<= uint(last)
+		value <<= uint(last)
+		avail -= last
 	}
-	r.value, r.n, r.size = value, avail, size
+	r.value, r.n, r.size, r.last = value, avail, size, last
 	return uint8(^node)
 }
 
@@ -395,6 +412,7 @@ func (d *decoder) readBlock(r *boolReader, typ int, ctx uint8, q *[2]int32, n in
 		r.size = split << uint(shift)
 		r.value = value << uint(shift)
 		r.n = avail - shift
+		r.last = shift
 		return 0
 	}
 	value -= top
@@ -419,7 +437,7 @@ func (d *decoder) readBlock(r *boolReader, typ int, ctx uint8, q *[2]int32, n in
 			avail -= shift
 			n++
 			if n == 16 {
-				r.value, r.n, r.size = value, avail, size
+				r.value, r.n, r.size, r.last = value, avail, size, shift
 				return 16
 			}
 			p = &probs[bands[n]&7][0]
@@ -472,7 +490,7 @@ func (d *decoder) readBlock(r *boolReader, typ int, ctx uint8, q *[2]int32, n in
 		out[zigzag[n&15]&15] = int16(v * q[min(n, 1)])
 		n++
 		if n == 16 {
-			r.value, r.n, r.size = value, avail, size
+			r.value, r.n, r.size, r.last = value, avail, size, shift
 			return 16
 		}
 
@@ -484,6 +502,7 @@ func (d *decoder) readBlock(r *boolReader, typ int, ctx uint8, q *[2]int32, n in
 			r.size = split << uint(shift)
 			r.value = value << uint(shift)
 			r.n = avail - shift
+			r.last = shift
 			return n
 		}
 		value -= top

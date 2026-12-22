@@ -321,26 +321,41 @@ func readFile(r io.Reader, mode readMode) (*file, error) {
 		return nil, FormatError("not a WebP file")
 	}
 	chunks := &chunkReader{r: r, remaining: int64(binary.LittleEndian.Uint32(h[4:])) - 4}
+	f, err := readChunks(chunks, mode)
+	if err != nil || mode == readConfig || f.animated && mode == readFirst {
+		return f, err
+	}
+	// Do not take a truncated file for a complete one.
+	if _, err := io.CopyN(io.Discard, r, chunks.remaining); err != nil {
+		return nil, unexpected(err)
+	}
+	return f, nil
+}
+
+func readChunks(chunks *chunkReader, mode readMode) (*file, error) {
 	id, size, err := chunks.next()
 	if err != nil {
 		return nil, err
 	}
 	f := new(file)
-	if id != "VP8X" {
+	if id == "VP8 " || id == "VP8L" {
 		var still frame
-		if err := still.read(chunks, id, size, mode, false); err != nil {
+		if err := still.read(chunks, id, size, mode); err != nil {
 			return nil, err
 		}
 		f.width, f.height, f.frames = still.width, still.height, []frame{still}
 		return f, nil
+	}
+	if id != "VP8X" {
+		return nil, FormatError("unknown kind of image")
 	}
 
 	x, err := chunks.read(size)
 	if err != nil {
 		return nil, err
 	}
-	if len(x) < 10 {
-		return nil, FormatError("VP8X chunk too short")
+	if len(x) != 10 {
+		return nil, FormatError("wrong size of VP8X chunk")
 	}
 	f.width, f.height = uint24(x[4:])+1, uint24(x[7:])+1
 	if x[0]&flagAnimation == 0 {
@@ -348,7 +363,7 @@ func readFile(r io.Reader, mode readMode) (*file, error) {
 			return nil, err
 		}
 		var still frame
-		if err := still.read(chunks, id, size, mode, x[0]&flagAlpha != 0); err != nil {
+		if err := still.read(chunks, id, size, mode); err != nil {
 			return nil, err
 		}
 		if still.width != f.width || still.height != f.height {
@@ -421,7 +436,7 @@ func (f *frame) parse(data []byte) error {
 	chunks := &chunkReader{r: bytes.NewReader(data[header:]), remaining: int64(len(data) - header)}
 	id, size, err := chunks.next()
 	if err == nil {
-		err = f.read(chunks, id, size, readFirst, true)
+		err = f.read(chunks, id, size, readFirst)
 	}
 	if err == io.ErrUnexpectedEOF {
 		return FormatError("incomplete frame")
@@ -432,18 +447,18 @@ func (f *frame) parse(data []byte) error {
 	return err
 }
 
-// read reads chunks up to the image, given the header of the first one. If
-// useAlpha is not set, it ignores an alpha chunk.
-func (f *frame) read(chunks *chunkReader, id string, size int64, mode readMode, useAlpha bool) error {
+// read reads chunks up to the image, given the header of the first one. As in
+// libwebp, an alpha chunk counts even if the VP8X chunk does not announce it.
+func (f *frame) read(chunks *chunkReader, id string, size int64, mode readMode) error {
 	for {
 		switch {
 		case id == "VP8 " || id == "VP8L":
+			n := size
 			if mode == readConfig {
-				size = min(size, 10)
+				n = min(n, 10)
 			}
 			var err error
-			// The padding after the last chunk is often missing.
-			if f.data, err = readPrefix(chunks.r, size); err != nil {
+			if f.data, err = readPrefix(chunks.r, n); err != nil {
 				return err
 			}
 			if id == "VP8L" {
@@ -453,17 +468,17 @@ func (f *frame) read(chunks *chunkReader, id string, size int64, mode readMode, 
 					return FormatError(err.Error())
 				}
 				f.width, f.height = c.Width, c.Height
-			} else if f.width, f.height, err = vp8.DecodeConfig(f.data); err != nil {
+			} else if f.width, f.height, err = vp8.DecodeConfig(f.data, size); err != nil {
 				return FormatError(err.Error())
 			}
 			return nil
-		case id == "ALPH" && useAlpha && f.alpha == nil && mode != readConfig:
+		case id == "ALPH" && mode != readConfig:
 			var err error
 			if f.alpha, err = chunks.read(size); err != nil {
 				return err
 			}
 		default:
-			if id == "ALPH" && useAlpha && f.alpha == nil {
+			if id == "ALPH" {
 				f.alpha = []byte{}
 			}
 			if err := chunks.skip(size); err != nil {

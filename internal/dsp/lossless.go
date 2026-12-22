@@ -55,13 +55,3 @@ func StoreRGBA(dst []byte, pix []uint32) {
 		binary.BigEndian.PutUint32(dst[4*i:], p<<8|p>>24)
 	}
 }
-
-// MakeOpaque sets the alpha of all pixels to 255.
-func MakeOpaque(pix []uint32) {
-	if useSIMD {
-		pix = pix[makeOpaqueSIMD(pix):]
-	}
-	for i := range pix {
-		pix[i] |= 0xff000000
-	}
-}

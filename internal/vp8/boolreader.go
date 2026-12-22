@@ -13,6 +13,7 @@ type boolReader struct {
 	value uint64 // the bits that follow, starting at bit 63
 	n     int    // valid bits in value beyond the leading eight; may be negative
 	size  uint32 // width of the interval, 128 to 255
+	last  int    // bits that the latest symbol took
 }
 
 func newBoolReader(data []byte) boolReader {
@@ -55,6 +56,7 @@ func (r *boolReader) get(prob uint8) bool {
 	r.size <<= uint(shift)
 	r.value <<= uint(shift)
 	r.n -= shift
+	r.last = shift
 	return bit
 }
 
@@ -88,5 +90,10 @@ func (r *boolReader) flagged(n int) int {
 	return r.signed(n)
 }
 
-// overrun reports whether bits beyond the data were needed.
-func (r *boolReader) overrun() bool { return r.pos-(r.n+8)>>3 > len(r.data) }
+// valid reports whether a boolWriter can have written the data. RFC 6386,
+// section 7.2 requires the value to stay below the size of the interval.
+func (r *boolReader) valid() bool { return len(r.data) == 0 || r.data[0] != 255 }
+
+// overrun reports whether bits beyond the data were needed. Decoding a symbol
+// looks at eight bits, even if it takes fewer.
+func (r *boolReader) overrun() bool { return r.n+r.last < 8*(r.pos-len(r.data)) }
