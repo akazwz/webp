@@ -13,3 +13,4 @@ func sse4SIMD(a, b []byte, out *[4]int32)                      { panic("dsp: no 
 
 func filterRowsSIMD(a, b []byte, stride int, e Edge)    { panic("dsp: no SIMD") }
 func filterColumnsSIMD(a, b []byte, stride int, e Edge) { panic("dsp: no SIMD") }
+func bins4SIMD(c *[4]Block)                             { panic("dsp: no SIMD") }

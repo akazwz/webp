@@ -13,28 +13,49 @@ const (
 
 // encodeAlpha returns the payload of an ALPH chunk.
 func encodeAlpha(alpha []byte, width, height int, effort vp8l.Effort) []byte {
-	filters := []int{estimateFilter(alpha, width, height)}
-	switch {
-	case effort == vp8l.EffortBest:
-		filters = []int{filterNone, filterHorizontal, filterVertical, filterGradient}
-	case filters[0] != filterNone:
-		filters = append(filters, filterNone)
-	}
 	best := append([]byte{0}, alpha...) // uncompressed
 	pix := make([]uint32, len(alpha))
-	for _, f := range filters {
+	compress := func(filter int, effort vp8l.Effort) []byte {
 		src := alpha
-		if f != filterNone {
-			src = filterAlpha(alpha, width, f)
+		if filter != filterNone {
+			src = filterAlpha(alpha, width, filter)
 		}
 		for i, a := range src {
 			pix[i] = 0xff000000 | uint32(a)<<8
 		}
-		if data := vp8l.EncodeRaw(pix, width, height, effort); len(data)+1 < len(best) {
+		return vp8l.EncodeRaw(pix, width, height, effort)
+	}
+
+	filters := []int{filterNone}
+	if countValues(alpha) > 16 { // fewer are packed by a palette
+		if effort == vp8l.EffortBest {
+			filters = []int{filterNone, filterHorizontal, filterVertical, filterGradient}
+		} else if f := estimateFilter(alpha, width, height); f != filterNone {
+			// The compression has predictors of its own, so filters help only
+			// sometimes. A quick trial tells.
+			if len(compress(f, vp8l.EffortFast)) < len(compress(filterNone, vp8l.EffortFast)) {
+				filters[0] = f
+			}
+		}
+	}
+	for _, f := range filters {
+		if data := compress(f, effort); len(data)+1 < len(best) {
 			best = append([]byte{byte(1 | f<<2)}, data...)
 		}
 	}
 	return best
+}
+
+func countValues(alpha []byte) int {
+	var seen [256]bool
+	n := 0
+	for _, a := range alpha {
+		if !seen[a] {
+			seen[a] = true
+			n++
+		}
+	}
+	return n
 }
 
 // estimateFilter picks the filter whose residuals take the fewest values.

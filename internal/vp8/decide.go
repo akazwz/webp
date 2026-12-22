@@ -94,6 +94,10 @@ func (e *encoder) choose16() {
 		}
 		s.texture = (seg.lambdaTexture*loss + 128) >> 8
 		s.header = int64(modeCosts16[mode])
+		s.rate = 0
+		if s.update(seg.lambdaI16); s.score >= best.score {
+			continue // the rate only adds to the score
+		}
 		s.rate = int64(e.cost16(s))
 		if flat {
 			for y := range s.luma {
@@ -264,8 +268,8 @@ func (e *encoder) choose4() {
 		var srcTexture [4]int32
 		dsp.Texture4(e.src4[:], &srcTexture)
 		var levels [3][4]block
-		var best modeCandidate
-		best.score = maxScore
+		var candidates [12]modeCandidate
+		first := 0
 		for g := range levels {
 			// Modes 0 to 3, 4 to 7, and 8 to 9 with two unused blocks.
 			o := g>>1*4*stride + g&1*16
@@ -285,26 +289,41 @@ func (e *encoder) choose4() {
 			dsp.Texture4(rec[o:], &texture)
 			for k := 0; k < 4 && 4*g+k < numModesI4; k++ {
 				mode := 4*g + k
-				m := modeCandidate{
-					mode:       mode,
-					distortion: int64(sse[k]),
-					texture:    (seg.lambdaTexture*textureLoss(texture[k], srcTexture[k]) + 128) >> 8,
-					header:     int64(modeCosts[mode]),
-					nz:         nz >> k & 1,
+				m := &candidates[mode]
+				m.mode = mode
+				m.distortion = int64(sse[k])
+				m.texture = (seg.lambdaTexture*textureLoss(texture[k], srcTexture[k]) + 128) >> 8
+				m.header = int64(modeCosts[mode])
+				m.nz = nz >> k & 1
+				m.score = 256*(m.distortion+m.texture) + m.header*seg.lambdaI4
+				if m.score < candidates[first].score {
+					first = mode
 				}
-				fixed := 256*(m.distortion+m.texture) + m.header*seg.lambdaI4
-				if fixed >= best.score {
-					continue
-				}
-				lv := &levels[g][k]
-				if mode > 0 && countAC(lv) <= flatLimitI4 {
-					m.rate = flatPenalty
-				}
-				m.rate += int64(e.blockCost(typeI4, 0, ctx, lv, lastNonZero(lv)))
-				m.score = fixed + m.rate*seg.lambdaI4
-				if m.score < best.score {
-					best = m
-				}
+			}
+		}
+		// The rate only adds to the score. Starting with the most promising
+		// mode saves computing it for most of the others.
+		best := modeCandidate{score: maxScore}
+		for i := -1; i < numModesI4; i++ {
+			mode := i
+			if i < 0 {
+				mode = first
+			} else if i == first {
+				continue
+			}
+			m := &candidates[mode]
+			if m.score >= best.score {
+				continue
+			}
+			lv := &levels[mode>>2][mode&3]
+			last := lastNonZero(lv)
+			if mode > 0 && (last <= flatLimitI4 || countAC(lv) <= flatLimitI4) {
+				m.rate = flatPenalty
+			}
+			m.rate += int64(e.blockCost(typeI4, 0, ctx, lv, last))
+			m.score += m.rate * seg.lambdaI4
+			if m.score < best.score {
+				best = *m
 			}
 		}
 		s.distortion += best.distortion
@@ -349,6 +368,10 @@ func (e *encoder) chooseChroma() {
 		s.distortion = int64(dsp.SSE16(src, e.tmp[offU:], 8))
 		s.texture = 0
 		s.header = int64(modeCostsUV[mode])
+		s.rate = 0
+		if s.update(seg.lambdaUV); s.score >= best {
+			continue
+		}
 		s.rate = int64(e.costChroma(s))
 		if mode > 0 {
 			n := 0

@@ -38,22 +38,46 @@ func entropy(counts []uint32) float32 {
 	return xlogx(total) - sum
 }
 
-// combinedEntropy returns entropy(a) + entropy(a+b).
-func combinedEntropy(a, b *[256]uint32) float32 {
-	var totalA, totalB uint32
-	var sum float32
-	for i, v := range a {
-		w := b[i]
+// A runningCounts accumulates the counts of tiles. It keeps the terms of its
+// entropy, so that the effect of adding a tile is quick to tell.
+type runningCounts struct {
+	counts [256]uint32
+	terms  [256]float32
+	total  uint32
+	sum    float32
+}
+
+func (r *runningCounts) add(c *[256]uint32) {
+	for i, v := range c {
 		if v != 0 {
-			totalA += v
-			totalB += v + w
-			sum += xlogx(v) + xlogx(v+w)
-		} else if w != 0 {
-			totalB += w
-			sum += xlogx(w)
+			r.counts[i] += v
+			r.total += v
+			x := xlogx(r.counts[i])
+			r.sum += x - r.terms[i]
+			r.terms[i] = x
 		}
 	}
-	return xlogx(totalA) + xlogx(totalB) - sum
+}
+
+// combinedEntropy returns the entropy of c plus that of r with c added.
+func (r *runningCounts) combinedEntropy(c *[256]uint32) float32 {
+	var total uint32
+	sum := r.sum
+	for i := 0; i < len(c); i += 4 {
+		// Most counts of a tile are zero.
+		g := (*[4]uint32)(c[i:])
+		if g[0]|g[1]|g[2]|g[3] == 0 {
+			continue
+		}
+		counts, terms := (*[4]uint32)(r.counts[i:]), (*[4]float32)(r.terms[i:])
+		for k, v := range g {
+			if v != 0 {
+				total += v
+				sum += xlogx(v) + xlogx(v+counts[k]) - terms[k]
+			}
+		}
+	}
+	return xlogx(total) + xlogx(total+r.total) - sum
 }
 
 // codeCost estimates the bits of coding symbols with counts a+b, including

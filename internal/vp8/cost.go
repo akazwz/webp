@@ -12,7 +12,7 @@ func bitCost(bit bool, prob uint8) int {
 // Levels from maxVariableLevel on share the same adaptive symbols.
 const maxVariableLevel = 67
 
-// A levelCosts table gives the adaptive cost of each level, including, for a
+// A levelCosts table gives the cost of each level, including, for a
 // context other than zero, the "not the end of the block" flag before it.
 type levelCosts [maxVariableLevel + 1]uint16
 
@@ -41,13 +41,19 @@ func (t *costTables) update(p *coeffProbs) {
 					}
 					table[v] = uint16(cost)
 				}
+				for v := range table {
+					table[v] += levelFixedCosts[v]
+				}
 			}
 		}
 	}
 }
 
 func (t *levelCosts) cost(level int) int {
-	return int(levelFixedCosts[level&2047]) + int(t[min(level, maxVariableLevel)])
+	if level < maxVariableLevel {
+		return int(t[level])
+	}
+	return int(t[maxVariableLevel]) + int(levelFixedCosts[level&2047]) - int(levelFixedCosts[maxVariableLevel])
 }
 
 // blockCost returns the cost of coding a block.
@@ -81,6 +87,12 @@ func (e *encoder) blockCost(typ, first, ctx int, levels *[16]int16, last int) in
 // lastNonZero returns the position of the last non-zero level, or -1.
 func lastNonZero(levels *[16]int16) int {
 	n := 15
+	if l := levels; l[8]|l[9]|l[10]|l[11]|l[12]|l[13]|l[14]|l[15] == 0 {
+		n = 7
+		if l[4]|l[5]|l[6]|l[7] == 0 {
+			n = 3
+		}
+	}
 	for n >= 0 && levels[n&15] == 0 {
 		n--
 	}

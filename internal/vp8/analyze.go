@@ -62,9 +62,10 @@ type coeffHistogram [32]int
 func (h *coeffHistogram) add(src, pred []byte) {
 	var c [4]block
 	dsp.ForwardDCT4(src, pred, &c)
+	dsp.Bins4(&c)
 	for i := range c {
 		for _, v := range c[i] {
-			h[min(max(int(v), -int(v))>>3, 31)]++
+			h[v&31]++
 		}
 	}
 }

@@ -1,6 +1,9 @@
 package vp8l
 
-import "math"
+import (
+	"math"
+	"math/bits"
+)
 
 // A token is a literal pixel (n is zero), a color cache index (n is negative),
 // or a copy of n pixels from distance code v.
@@ -15,7 +18,7 @@ type matches struct {
 }
 
 const (
-	hashBits    = 18
+	maxHashBits = 18
 	maxDistance = 1<<20 - 120
 	niceLength  = 256 // stop searching after a match this long
 )
@@ -39,14 +42,12 @@ func findMatches(pix []uint32, width, depth int) *matches {
 	}
 	// Chain the positions whose next two pixels have the same hash.
 	chain := make([]int32, n)
-	heads := make([]int32, 1<<hashBits)
-	for i := range heads {
-		heads[i] = -1
-	}
+	hashBits := min(bits.Len(uint(n))+1, maxHashBits)
+	heads := make([]int32, 1<<hashBits) // plus one
 	for i := 0; i+1 < n; i++ {
 		h := (pix[i]*0xc6a4a793 + pix[i+1]*0x5bd1e996) >> (32 - hashBits)
-		chain[i] = heads[h]
-		heads[h] = int32(i)
+		chain[i] = heads[h] - 1
+		heads[h] = int32(i) + 1
 	}
 
 	for i := n - 2; i > 0; {
@@ -193,21 +194,63 @@ func useCache(tokens []token, pix []uint32, hits []bool, bits int) []token {
 
 // chooseCache returns the size of the color cache that suits the tokens best,
 // with the tokens and the cache hits for it.
-func chooseCache(tokens []token, pix []uint32, limit int) (bits int, best []token, hits []bool) {
-	best = tokens
-	h := countTokens(tokens, 0)
-	h.updateCost()
-	cost := h.cost
-	for b := 1; b <= limit; b++ {
-		hs := cacheHits(pix, b)
-		ts := useCache(tokens, pix, hs, b)
-		h := countTokens(ts, b)
-		h.updateCost()
-		if h.cost < cost {
-			cost, bits, best, hits = h.cost, b, ts, hs
+func chooseCache(tokens []token, pix []uint32, limit int) (int, []token, []bool) {
+	if limit == 0 {
+		return 0, tokens, nil
+	}
+	// Try all sizes at once. The index in a smaller cache is a prefix of the
+	// one in a larger cache.
+	histograms := make([]*histogram, limit+1)
+	caches := make([][]uint32, limit+1)
+	for b := range histograms {
+		histograms[b] = newHistogram(b)
+		caches[b] = make([]uint32, 1<<b)
+	}
+	none := histograms[0]
+	i := 0
+	for _, t := range tokens {
+		if t.n == 0 {
+			none.add(t)
+			key := cacheIndex(t.v, limit)
+			for b := limit; b > 0; b-- {
+				if slot := &caches[b][key]; *slot == t.v {
+					histograms[b].counts[histCache+key]++
+				} else {
+					*slot = t.v
+					histograms[b].add(t)
+				}
+				key >>= 1
+			}
+			i++
+			continue
+		}
+		for _, h := range histograms {
+			h.add(t)
+		}
+		end := i + int(t.n)
+		for last := ^pix[i]; i < end; i++ {
+			if p := pix[i]; p != last {
+				last = p
+				key := cacheIndex(p, limit)
+				for b := limit; b > 0; b-- {
+					caches[b][key] = p
+					key >>= 1
+				}
+			}
 		}
 	}
-	return
+	bits := 0
+	for b, h := range histograms {
+		h.updateCost()
+		if h.cost < histograms[bits].cost {
+			bits = b
+		}
+	}
+	if bits == 0 {
+		return 0, tokens, nil
+	}
+	hits := cacheHits(pix, bits)
+	return bits, useCache(tokens, pix, hits, bits), hits
 }
 
 // costModel estimates the bits of tokens from their frequencies.

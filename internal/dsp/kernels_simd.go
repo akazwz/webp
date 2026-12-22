@@ -248,3 +248,13 @@ func sse4SIMD(a, b []byte, out *[4]int32) {
 	}
 	s0.ConcatAddPairs(s1).StoreArray(out)
 }
+
+func bins4SIMD(c *[4]Block) {
+	limit := archsimd.BroadcastUint16x8(31)
+	for b := range c {
+		for i := 0; i < 16; i += 8 {
+			p := (*[8]int16)(c[b][i:])
+			archsimd.LoadInt16x8Array(p).Abs().ShiftAllRight(3).Min(limit).BitsToInt16().StoreArray(p)
+		}
+	}
+}

@@ -220,7 +220,7 @@ func hasRedOrBlue(pix []uint32) bool {
 
 // tokenize parses an image into tokens.
 func (e *encoder) tokenize(pix []uint32, width, maxCache int) ([]token, int) {
-	depth, rounds := 48, 2
+	depth, rounds := 24, 2
 	switch e.effort {
 	case EffortFast:
 		depth, rounds = 8, 0

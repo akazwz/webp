@@ -1,6 +1,10 @@
 package vp8
 
-import "webp/internal/dsp"
+import (
+	"encoding/binary"
+
+	"webp/internal/dsp"
+)
 
 const stride = dsp.Stride
 
@@ -36,13 +40,19 @@ var (
 	predC  = [numModes]int{predUV, predUV + 16, predUV + 8*stride, predUV + 8*stride + 16}
 )
 
+// fillRow sets eight or sixteen samples to v.
+func fillRow(row []byte, v byte, size int) {
+	w := uint64(v) * 0x0101010101010101
+	binary.LittleEndian.PutUint64(row, w)
+	if size == 16 {
+		binary.LittleEndian.PutUint64(row[8:], w)
+	}
+}
+
 // fill sets a square block to v.
 func fill(dst []byte, v byte, size int) {
-	for y := 0; y < size; y++ {
-		row := dst[y*stride:][:size]
-		for x := range row {
-			row[x] = v
-		}
+	for y := range size {
+		fillRow(dst[y*stride:], v, size)
 	}
 }
 
@@ -185,10 +195,7 @@ func predictMode(dst, top, left []byte, corner byte, size, mode int) {
 			return
 		}
 		for y, l := range left[:size] {
-			row := dst[y*stride:][:size]
-			for x := range row {
-				row[x] = l
-			}
+			fillRow(dst[y*stride:], l, size)
 		}
 	default:
 		sum, n := 0, 0

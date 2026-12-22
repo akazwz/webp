@@ -2,6 +2,7 @@ package vp8
 
 import (
 	"errors"
+	"math/bits"
 
 	"webp/internal/dsp"
 )
@@ -55,6 +56,7 @@ type decoder struct {
 
 	coeffs [6][4]block // four rows of luma, two of U, U, V, V
 	nzRows [6]uint8    // a bit per block with coefficients
+	acRows [4]uint8    // a bit per luma block with more than the first one
 	work   [workLen]byte
 }
 
@@ -303,7 +305,7 @@ func (d *decoder) readCoefficients(r *boolReader, x int) {
 		inner = 1
 	}
 	mb.filter = d.filters[mb.segment][inner]
-	d.nzRows = [6]uint8{}
+	d.nzRows, d.acRows = [6]uint8{}, [4]uint8{}
 	if mb.skip {
 		dcTop, dcLeft := top[contextDC], left[contextDC]
 		*top, *left = contexts{}, contexts{}
@@ -319,7 +321,7 @@ func (d *decoder) readCoefficients(r *boolReader, x int) {
 	any := uint8(0)
 	if !mb.is4x4 {
 		var dc, out block
-		nz := d.readBlock(r, typeI16DC, top[contextDC]+left[contextDC], &q.y2, 0, &dc)
+		nz := uint8(min(d.readBlock(r, typeI16DC, top[contextDC]+left[contextDC], &q.y2, 0, &dc), 1))
 		top[contextDC], left[contextDC] = nz, nz
 		if nz != 0 {
 			any = 1
@@ -335,7 +337,9 @@ func (d *decoder) readCoefficients(r *boolReader, x int) {
 	}
 	for by := range 4 {
 		for bx := range 4 {
-			nz := d.readBlock(r, typ, top[bx]+left[by], &q.y1, first, &d.coeffs[by][bx])
+			end := d.readBlock(r, typ, top[bx]+left[by], &q.y1, first, &d.coeffs[by][bx])
+			nz := uint8(min(end, 1))
+			d.acRows[by] |= uint8(min(end>>1, 1)) << bx
 			top[bx], left[by] = nz, nz
 			d.nzRows[by] |= nz << bx
 		}
@@ -344,7 +348,7 @@ func (d *decoder) readCoefficients(r *boolReader, x int) {
 	for c := 0; c < 4; c += 2 {
 		for by := range 2 {
 			for bx := range 2 {
-				nz := d.readBlock(r, typeChroma, top[4+c+bx]+left[4+c+by], &q.uv, 0, &d.coeffs[4+by][c+bx])
+				nz := uint8(min(d.readBlock(r, typeChroma, top[4+c+bx]+left[4+c+by], &q.uv, 0, &d.coeffs[4+by][c+bx]), 1))
 				top[4+c+bx], left[4+c+by] = nz, nz
 				d.nzRows[4+by] |= nz << (c + bx)
 				any |= nz
@@ -354,37 +358,107 @@ func (d *decoder) readCoefficients(r *boolReader, x int) {
 	mb.filter.inner = mb.is4x4 || any != 0
 }
 
-// readBlock returns whether the block has any tokens but the end of block.
-func (d *decoder) readBlock(r *boolReader, typ int, ctx uint8, q *[2]int32, n int, out *block) uint8 {
+// readBlock reads the coefficients of a block from position n on. It returns
+// the end of the coefficients that have tokens, or zero if there are none.
+//
+// Most of the decoding time is spent here, so the common symbols are decoded
+// in place, on local copies of the reader's state. Each takes up to seven bits.
+func (d *decoder) readBlock(r *boolReader, typ int, ctx uint8, q *[2]int32, n int, out *block) int {
 	probs := &d.probs[typ]
 	p := &probs[bands[n]&7][ctx]
 	if !r.get(p[0]) {
 		return 0
 	}
+	value, avail, size := r.value, r.n, r.size
 	for {
-		for !r.get(p[1]) {
+		if avail < 28 {
+			r.value, r.n = value, avail
+			r.fill()
+			value, avail = r.value, r.n
+		}
+		// Is the coefficient zero?
+		split := 1 + (size-1)*uint32(p[1])>>8
+		top := uint64(split) << 56
+		if value < top {
+			shift := bits.LeadingZeros8(uint8(split))
+			size = split << uint(shift)
+			value <<= uint(shift)
+			avail -= shift
 			n++
 			if n == 16 {
-				return 1
+				r.value, r.n, r.size = value, avail, size
+				return 16
 			}
 			p = &probs[bands[n]&7][0]
+			continue
 		}
+		value -= top
+		size -= split
+		shift := bits.LeadingZeros8(uint8(size))
+		size <<= uint(shift)
+		value <<= uint(shift)
+		avail -= shift
+
+		// Is it larger than one?
 		v := int32(1)
 		next := &probs[bands[n+1]&7]
-		if !r.get(p[2]) {
+		split = 1 + (size-1)*uint32(p[2])>>8
+		top = uint64(split) << 56
+		if value < top {
+			shift = bits.LeadingZeros8(uint8(split))
+			size = split << uint(shift)
+			value <<= uint(shift)
+			avail -= shift
 			p = &next[1]
 		} else {
+			value -= top
+			size -= split
+			shift = bits.LeadingZeros8(uint8(size))
+			r.size = size << uint(shift)
+			r.value = value << uint(shift)
+			r.n = avail - shift
 			v = readLarge(r, p)
+			if r.n < 14 {
+				r.fill()
+			}
+			value, avail, size = r.value, r.n, r.size
 			p = &next[2]
 		}
-		if r.get(128) {
-			v = -v
-		}
-		out[zigzag[n&15]] = int16(v * q[min(n, 1)])
+
+		// The sign is unpredictable, so avoid a branch.
+		split = (size + 1) >> 1
+		_, less := bits.Sub64(value, uint64(split)<<56, 0)
+		negative := less - 1 // all ones, or zero
+		value -= uint64(split) << 56 & negative
+		size = split + (size-2*split)&uint32(negative)
+		shift = bits.LeadingZeros8(uint8(size))
+		size <<= uint(shift)
+		value <<= uint(shift)
+		avail -= shift
+		v = (v ^ int32(negative)) - int32(negative)
+		out[zigzag[n&15]&15] = int16(v * q[min(n, 1)])
 		n++
-		if n == 16 || !r.get(p[0]) {
-			return 1
+		if n == 16 {
+			r.value, r.n, r.size = value, avail, size
+			return 16
 		}
+
+		// Do more coefficients follow?
+		split = 1 + (size-1)*uint32(p[0])>>8
+		top = uint64(split) << 56
+		if value < top {
+			shift = bits.LeadingZeros8(uint8(split))
+			r.size = split << uint(shift)
+			r.value = value << uint(shift)
+			r.n = avail - shift
+			return n
+		}
+		value -= top
+		size -= split
+		shift = bits.LeadingZeros8(uint8(size))
+		size <<= uint(shift)
+		value <<= uint(shift)
+		avail -= shift
 	}
 }
 
@@ -517,8 +591,23 @@ func (d *decoder) predictBlocks(mb *decodedMB, x int, top *topRow, topY, leftY [
 		p := out[4*(i>>2)*stride+4*(i&3):]
 		predict4(p, border, &s, int(mode))
 		if d.nzRows[i>>2]>>(i&3)&1 != 0 {
-			dsp.InverseDCT(p, &d.coeffs[i>>2][i&3])
+			c := &d.coeffs[i>>2][i&3]
+			if d.acRows[i>>2]>>(i&3)&1 != 0 {
+				dsp.InverseDCT(p, c)
+			} else {
+				addDC(p, (int(c[0])+4)>>3)
+			}
 		}
 		b.update(i, p)
+	}
+}
+
+// addDC adds v to a 4x4 block, which is what the inverse transform does if only
+// the first coefficient is not zero.
+func addDC(p []byte, v int) {
+	for y := range 4 {
+		row := p[y*stride:][:4]
+		row[0], row[1] = clip8(int(row[0])+v), clip8(int(row[1])+v)
+		row[2], row[3] = clip8(int(row[2])+v), clip8(int(row[3])+v)
 	}
 }

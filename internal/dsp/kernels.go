@@ -87,3 +87,12 @@ func FilterColumns(a, b []byte, stride int, e Edge) {
 	filterScalar(a, 1, stride, e)
 	filterScalar(b, 1, stride, e)
 }
+
+// Bins4 replaces each coefficient by its histogram bin, min(|c|/8, 31).
+func Bins4(c *[4]Block) {
+	if useSIMD {
+		bins4SIMD(c)
+		return
+	}
+	bins4Scalar(c)
+}

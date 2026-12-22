@@ -197,3 +197,11 @@ func filterScalar(p []byte, step, next int, e Edge) {
 		}
 	}
 }
+
+func bins4Scalar(c *[4]Block) {
+	for b := range c {
+		for i, v := range c[b] {
+			c[b][i] = min(max(v, -v)>>3, 31)
+		}
+	}
+}

@@ -154,11 +154,11 @@ func compare(dir, name string, src image.Image) error {
 	return nil
 }
 
-// best returns the least of up to five measurements, or fewer if they are slow.
+// best returns the least of three to ten measurements, depending on how slow they are.
 func best(measure func() (time.Duration, error)) (time.Duration, error) {
 	least := time.Duration(1<<63 - 1)
 	start := time.Now()
-	for i := 0; i < 5 && (i == 0 || time.Since(start) < time.Second); i++ {
+	for i := 0; i < 10 && (i < 3 || time.Since(start) < time.Second); i++ {
 		d, err := measure()
 		if err != nil {
 			return 0, err

@@ -86,12 +86,20 @@ func (c *channelCounts) add(pix []uint32) {
 	}
 }
 
-func (c *channelCounts) merge(o *channelCounts) {
-	for k := range c {
-		for i, v := range o[k] {
-			c[k][i] += v
+// varyingChannels returns which channels have more than one value, in the
+// order of channelCounts. Others cost nothing with any transform.
+func varyingChannels(pix []uint32) []int {
+	diff := uint32(0)
+	for _, p := range pix {
+		diff |= p ^ pix[0]
+	}
+	var channels []int
+	for k := range 4 {
+		if diff>>(8*k)&255 != 0 {
+			channels = append(channels, k)
 		}
 	}
+	return channels
 }
 
 // smallBonus rewards values close to zero, which later stages like.
@@ -125,11 +133,15 @@ func predict(pix []uint32, width, height, bits int, modes []int) (residuals, til
 
 	perRow := tiles(width, bits)
 	tileModes = make([]uint32, perRow*tiles(height, bits))
-	var total channelCounts
-	total.add(residuals[:width])
+	channels := varyingChannels(pix)
+	var total [4]runningCounts
+	var counts, bestCounts channelCounts
+	counts.add(residuals[:width])
+	for _, k := range channels {
+		total[k].add(&counts[k])
+	}
 	size := 1 << bits
 	trial, best := make([]uint32, size*size), make([]uint32, size*size)
-	var counts, bestCounts channelCounts
 	for i := range tileModes {
 		x0, y0 := i%perRow<<bits, i/perRow<<bits
 		x1, y1 := min(x0+size, width), min(y0+size, height)
@@ -141,15 +153,24 @@ func predict(pix []uint32, width, height, bits int, modes []int) (residuals, til
 		}
 		bestMode, bestCost := 0, float32(maxCost)
 		for _, mode := range modes {
-			counts = channelCounts{}
+			for _, k := range channels {
+				counts[k] = [256]uint32{}
+			}
 			for y := y0; y < y1; y++ {
 				out := trial[(y-y0)*n:][:n]
 				predictRow(out, pix[y*width:], pix[(y-1)*width:], x0, x1, mode)
-				counts.add(out)
+				if len(channels) == 1 {
+					c, shift := &counts[channels[0]], 8*channels[0]
+					for _, p := range out {
+						c[p>>shift&255]++
+					}
+				} else {
+					counts.add(out)
+				}
 			}
 			cost := float32(0)
-			for k := range counts {
-				cost += combinedEntropy(&counts[k], &total[k]) - smallBonus(&counts[k], 1)
+			for _, k := range channels {
+				cost += total[k].combinedEntropy(&counts[k]) - smallBonus(&counts[k], 1)
 			}
 			m := uint32(black | mode<<8)
 			if i >= perRow && tileModes[i-perRow] == m {
@@ -161,11 +182,15 @@ func predict(pix []uint32, width, height, bits int, modes []int) (residuals, til
 			if cost < bestCost {
 				bestCost, bestMode = cost, mode
 				trial, best = best, trial
-				bestCounts = counts
+				for _, k := range channels {
+					bestCounts[k] = counts[k]
+				}
 			}
 		}
 		tileModes[i] = uint32(black | bestMode<<8)
-		total.merge(&bestCounts)
+		for _, k := range channels {
+			total[k].add(&bestCounts[k])
+		}
 		for y := y0; y < y1; y++ {
 			copy(residuals[y*width+x0:], best[(y-y0)*n:][:n])
 		}
@@ -178,7 +203,7 @@ func predict(pix []uint32, width, height, bits int, modes []int) (residuals, til
 func decorrelate(pix []uint32, width, height, bits, steps int) []uint32 {
 	perRow := tiles(width, bits)
 	multipliers := make([]uint32, perRow*tiles(height, bits))
-	var totalRed, totalBlue [256]uint32
+	var totalRed, totalBlue runningCounts
 	size := 1 << bits
 	tile := make([]uint32, 0, size*size)
 	for i := range multipliers {
@@ -214,7 +239,7 @@ func decorrelate(pix []uint32, width, height, bits, steps int) []uint32 {
 			for _, p := range tile {
 				c[uint8(int32(p>>16)-colorDelta(m, uint8(p>>8)))]++
 			}
-			return combinedEntropy(&c, &totalRed) - smallBonus(&c, 3) - bonus(greenToRed, 0)
+			return totalRed.combinedEntropy(&c) - smallBonus(&c, 3) - bonus(greenToRed, 0)
 		}
 		blueCost := func(greenToBlue, redToBlue int) float32 {
 			var c [256]uint32
@@ -222,7 +247,7 @@ func decorrelate(pix []uint32, width, height, bits, steps int) []uint32 {
 			for _, p := range tile {
 				c[uint8(int32(p)-colorDelta(g, uint8(p>>8))-colorDelta(r, uint8(p>>16)))]++
 			}
-			return combinedEntropy(&c, &totalBlue) - smallBonus(&c, 3) - bonus(greenToBlue, 8) - bonus(redToBlue, 16)
+			return totalBlue.combinedEntropy(&c) - smallBonus(&c, 3) - bonus(greenToBlue, 8) - bonus(redToBlue, 16)
 		}
 
 		greenToRed, best := 0, redCost(0)
@@ -256,16 +281,19 @@ func decorrelate(pix []uint32, width, height, bits, steps int) []uint32 {
 		}
 
 		multipliers[i] = black | uint32(uint8(redToBlue))<<16 | uint32(uint8(greenToBlue))<<8 | uint32(uint8(greenToRed))
+		var reds, blues [256]uint32
 		for y := y0; y < y1; y++ {
 			for x, p := range pix[y*width+x0 : y*width+x1] {
 				green, red := uint8(p>>8), uint8(p>>16)
 				r := uint8(int32(red) - colorDelta(int8(greenToRed), green))
 				b := uint8(int32(p) - colorDelta(int8(greenToBlue), green) - colorDelta(int8(redToBlue), red))
-				totalRed[r]++
-				totalBlue[b]++
+				reds[r]++
+				blues[b]++
 				pix[y*width+x0+x] = p&^oddBytes | uint32(r)<<16 | uint32(b)
 			}
 		}
+		totalRed.add(&reds)
+		totalBlue.add(&blues)
 	}
 	return multipliers
 }

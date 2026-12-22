@@ -191,6 +191,27 @@ func BenchmarkMacroblock(b *testing.B) {
 		func() { sse16SIMD(src, pred, 16) })
 }
 
+func TestBinsMatch(t *testing.T) {
+	if !useSIMD {
+		t.Skip("no SIMD")
+	}
+	r := rand.New(rand.NewPCG(7, 8))
+	for range 10000 {
+		var a [4]Block
+		for b := range a {
+			for i := range a[b] {
+				a[b][i] = int16(r.IntN(4097)-2048) >> r.IntN(8)
+			}
+		}
+		b := a
+		bins4Scalar(&a)
+		bins4SIMD(&b)
+		if a != b {
+			t.Fatalf("bins differ: %v %v", a, b)
+		}
+	}
+}
+
 func TestLoopFiltersMatch(t *testing.T) {
 	if !useSIMD {
 		t.Skip("no SIMD")
