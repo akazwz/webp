@@ -20,7 +20,6 @@ type segment struct {
 	alpha, beta int // relative susceptibility: -127 to 127, and 0 to 255
 	quant       int
 	filter      int
-	maxEdge     int // largest DC step seen in smooth macroblocks
 
 	y1, y2, uv dsp.Matrix
 
@@ -88,7 +87,6 @@ func (e *encoder) setQuality() {
 
 	for i := range e.segments[:e.numSegments] {
 		s := &e.segments[i]
-		s.maxEdge = 0
 		at := func(d, hi int) int { return clamp(s.quant+d, 0, hi) }
 		q4 := setMatrix(&s.y1, dcTable[s.quant], acTable[s.quant], 0)
 		q16 := setMatrix(&s.y2, 2*dcTable[s.quant], ac2Table[s.quant], 1)
@@ -134,11 +132,12 @@ func (e *encoder) mergeSegments() {
 }
 
 // adjustFilter strengthens the filter where flat macroblocks show DC steps.
-func (e *encoder) adjustFilter() {
+func (e *encoder) adjustFilter(maxEdge *[4]int) {
 	e.filterLevel = 0
 	for i := range e.segments {
-		s := &e.segments[min(i, e.numSegments-1)]
-		step := s.maxEdge * int(s.y2.Q[1]) >> 3
+		k := min(i, e.numSegments-1)
+		s := &e.segments[k]
+		step := maxEdge[k] * int(s.y2.Q[1]) >> 3
 		s.filter = max(s.filter, int(filterLevels[0][min(step, 63)]))
 		e.segments[i].filter = s.filter
 		e.filterLevel = max(e.filterLevel, s.filter)

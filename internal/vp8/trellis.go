@@ -11,7 +11,7 @@ var trellisWeights = [16]int64{30, 27, 19, 11, 27, 24, 17, 10, 19, 17, 12, 8, 11
 // the best balance of rate and distortion. For each coefficient it considers
 // the levels just below and above the exact quotient. The result is the
 // mask of non-zero levels.
-func (e *encoder) trellis(in, out *block, ctx, typ int, m *dsp.Matrix, lambda int64) uint16 {
+func (e *mbEncoder) trellis(in, out *block, ctx, typ int, m *dsp.Matrix, lambda int64) uint16 {
 	first := 0
 	if typ == typeI16AC {
 		first = 1

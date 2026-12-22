@@ -3,6 +3,9 @@ package vp8l
 import (
 	"math"
 	"math/bits"
+	"slices"
+
+	"github.com/akazwz/webp/internal/par"
 )
 
 // A token is a literal pixel (n is zero), a color cache index (n is negative),
@@ -23,6 +26,16 @@ const (
 	niceLength  = 256 // stop searching after a match this long
 	longMatch   = 64
 )
+
+// chunkSize is the number of pixels that goroutines handle at a time. Some
+// results depend on it, but not on the number of goroutines.
+const chunkSize = 1 << 16
+
+// forEachChunk calls f for the chunks of n pixels.
+func forEachChunk(n int, f func(chunk, from, to int)) {
+	chunks := (n + chunkSize - 1) / chunkSize
+	par.Do(par.Workers(chunks), chunks, func(i int) { f(i, i*chunkSize, min((i+1)*chunkSize, n)) })
+}
 
 func matchLength(a, b []uint32) int {
 	b = b[:len(a)]
@@ -51,7 +64,16 @@ func findMatches(pix []uint32, width, depth int) *matches {
 		heads[h] = int32(i) + 1
 	}
 
-	for i := n - 2; i > 0; {
+	forEachChunk(n, func(_, from, to int) {
+		m.search(pix, chain, width, depth, max(from, 1), min(to, n-1))
+	})
+	return m
+}
+
+// search finds the matches of pix[from:to].
+func (m *matches) search(pix []uint32, chain []int32, width, depth, from, to int) {
+	n := len(pix)
+	for i := to - 1; i >= from; {
 		longest := min(n-i, maxMatch)
 		cur := pix[i : i+longest]
 		best, bestDist := 0, 0
@@ -78,13 +100,12 @@ func findMatches(pix []uint32, width, depth int) *matches {
 		for {
 			m.length[i], m.dist[i] = int32(best), int32(bestDist)
 			i--
-			if best == 0 || i < bestDist || i == 0 || pix[i] != pix[i-bestDist] {
+			if best == 0 || i < bestDist || i < from || pix[i] != pix[i-bestDist] {
 				break
 			}
 			best = min(best+1, maxMatch)
 		}
 	}
-	return m
 }
 
 // greedyTokens takes long matches where they are found, looking ahead a bit.
@@ -207,39 +228,11 @@ func chooseCache(tokens []token, pix []uint32, limit int) (int, []token, []bool)
 		histograms[b] = newHistogram(b)
 		caches[b] = make([]uint32, 1<<b)
 	}
-	none := histograms[0]
-	i := 0
-	for _, t := range tokens {
-		if t.n == 0 {
-			none.add(t)
-			key := cacheIndex(t.v, limit)
-			for b := limit; b > 0; b-- {
-				if slot := &caches[b][key]; *slot == t.v {
-					histograms[b].counts[histCache+key]++
-				} else {
-					*slot = t.v
-					histograms[b].add(t)
-				}
-				key >>= 1
-			}
-			i++
-			continue
-		}
-		for _, h := range histograms {
-			h.add(t)
-		}
-		end := i + int(t.n)
-		for last := ^pix[i]; i < end; i++ {
-			if p := pix[i]; p != last {
-				last = p
-				key := cacheIndex(p, limit)
-				for b := limit; b > 0; b-- {
-					caches[b][key] = p
-					key >>= 1
-				}
-			}
-		}
-	}
+	// Goroutines share the sizes evenly, by the time they take.
+	groups := par.Workers(min(limit, len(pix)/(chunkSize/2)))
+	par.Do(groups, groups, func(k int) {
+		tryCaches(tokens, pix, histograms, caches, k*limit/groups, (k+1)*limit/groups)
+	})
 	bits := 0
 	for b, h := range histograms {
 		h.updateCost()
@@ -252,6 +245,50 @@ func chooseCache(tokens []token, pix []uint32, limit int) (int, []token, []bool)
 	}
 	hits := cacheHits(pix, bits)
 	return bits, useCache(tokens, pix, hits, bits), hits
+}
+
+// tryCaches fills the histograms for the cache sizes above lo and up to hi, and
+// the one without a cache if lo is zero.
+func tryCaches(tokens []token, pix []uint32, histograms []*histogram, caches [][]uint32, lo, hi int) {
+	none := histograms[0]
+	copied := histograms[lo+1 : hi+1] // those that count every copy
+	if lo == 0 {
+		copied = histograms[:hi+1]
+	}
+	i := 0
+	for _, t := range tokens {
+		if t.n == 0 {
+			if lo == 0 {
+				none.add(t)
+			}
+			key := cacheIndex(t.v, hi)
+			for b := hi; b > lo; b-- {
+				if slot := &caches[b][key]; *slot == t.v {
+					histograms[b].counts[histCache+key]++
+				} else {
+					*slot = t.v
+					histograms[b].add(t)
+				}
+				key >>= 1
+			}
+			i++
+			continue
+		}
+		for _, h := range copied {
+			h.add(t)
+		}
+		end := i + int(t.n)
+		for last := ^pix[i]; i < end; i++ {
+			if p := pix[i]; p != last {
+				last = p
+				key := cacheIndex(p, hi)
+				for b := hi; b > lo; b-- {
+					caches[b][key] = p
+					key >>= 1
+				}
+			}
+		}
+	}
 }
 
 // costModel estimates the bits of tokens from their frequencies.
@@ -329,7 +366,22 @@ var longestOf = func() (t [numLengthCodes]int32) {
 // All lengths with the same symbol cost the same, and whatever can be coded
 // from some position can be coded at no greater cost from a later one. So only
 // the longest match per symbol needs to be considered, except for long matches.
+//
+// Chunks are handled separately, so no match goes beyond the end of one.
 func optimalTokens(pix []uint32, width int, m *matches, model *costModel, hits []bool, cacheBits int) []token {
+	parts := make([][]token, (len(pix)+chunkSize-1)/chunkSize)
+	forEachChunk(len(pix), func(i, from, to int) {
+		part := matches{m.dist[from:to], m.length[from:to]}
+		var h []bool
+		if hits != nil {
+			h = hits[from:to]
+		}
+		parts[i] = optimalChunk(pix[from:to], width, &part, model, h, cacheBits)
+	})
+	return slices.Concat(parts...)
+}
+
+func optimalChunk(pix []uint32, width int, m *matches, model *costModel, hits []bool, cacheBits int) []token {
 	n := len(pix)
 	costs := make([]float32, n+1)
 	steps := make([]token, n+1) // the token that ends at each position
@@ -351,7 +403,7 @@ func optimalTokens(pix []uint32, width int, m *matches, model *costModel, hits [
 		if c < costs[i+1] {
 			costs[i+1], steps[i+1] = c, t
 		}
-		length := m.length[i]
+		length := min(m.length[i], int32(n-i))
 		end := i + int(length)
 		if length < 2 {
 			continue

@@ -87,7 +87,7 @@ func TestReconstruction(t *testing.T) {
 		if !ok {
 			t.Fatal("first partition too large")
 		}
-		got, err := Decode(data)
+		got, err := Decode(data, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -120,7 +120,7 @@ func TestPartitionLimit(t *testing.T) {
 			if first > e.maxPartition {
 				t.Errorf("limit %d, effort %d: partition has %d bytes", limit, effort, first)
 			}
-			if _, err := Decode(data); err != nil {
+			if _, err := Decode(data, nil); err != nil {
 				t.Errorf("limit %d, effort %d: %v", limit, effort, err)
 			}
 			t.Logf("limit %d, effort %d: modes %d, partition %d", limit, effort, e.numModes, first)

@@ -78,7 +78,7 @@ func samples(data []byte) (format string, s []byte, err error) {
 		}
 		return "-pam", m.Pix, nil
 	}
-	p, alpha, err := f.decodeLossy()
+	p, alpha, err := f.decodeLossy(nil)
 	if err != nil {
 		return "-yuv", nil, err
 	}

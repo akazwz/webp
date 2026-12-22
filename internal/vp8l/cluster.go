@@ -1,12 +1,18 @@
 package vp8l
 
+import "github.com/akazwz/webp/internal/par"
+
 // cluster groups the histograms of image regions so that sharing prefix codes
 // saves more than it costs. It returns the merged histograms and the index of
 // the one for each region.
 func cluster(regions []*histogram, cacheBits int) ([]*histogram, []uint32) {
 	used := make([]*histogram, 0, len(regions))
+	forEachBatch(len(regions), func(from, to int) {
+		for _, h := range regions[from:to] {
+			h.updateCost()
+		}
+	})
 	for _, h := range regions {
-		h.updateCost()
 		if !h.empty() {
 			used = append(used, h)
 		}
@@ -24,22 +30,27 @@ func cluster(regions []*histogram, cacheBits int) ([]*histogram, []uint32) {
 	for i := range merged {
 		merged[i] = newHistogram(cacheBits)
 	}
+	forEachBatch(len(regions), func(from, to int) {
+		for i := from; i < to; i++ {
+			h := regions[i]
+			best := float32(maxCost)
+			if i > from { // likely the same as its neighbor
+				index[i] = index[i-1]
+				if h.empty() {
+					continue
+				}
+				g := groups[index[i]]
+				best = h.mergedCost(g, maxCost) - g.cost
+			}
+			for k, g := range groups {
+				if c := h.mergedCost(g, best+g.cost) - g.cost; c < best {
+					best = c
+					index[i] = uint32(k)
+				}
+			}
+		}
+	})
 	for i, h := range regions {
-		best := float32(maxCost)
-		if i > 0 { // likely the same as its neighbor
-			index[i] = index[i-1]
-			if h.empty() {
-				continue
-			}
-			g := groups[index[i]]
-			best = h.mergedCost(g, maxCost) - g.cost
-		}
-		for k, g := range groups {
-			if c := h.mergedCost(g, best+g.cost) - g.cost; c < best {
-				best = c
-				index[i] = uint32(k)
-			}
-		}
 		merged[index[i]].merge(h)
 	}
 	// Drop groups that lost all their regions.
@@ -61,6 +72,14 @@ func cluster(regions []*histogram, cacheBits int) ([]*histogram, []uint32) {
 }
 
 const maxCost = 1e30
+
+// forEachBatch calls f for batches of n histograms. Their size is fixed, so that
+// results do not depend on the number of goroutines.
+func forEachBatch(n int, f func(from, to int)) {
+	const size = 64
+	batches := (n + size - 1) / size
+	par.Do(par.Workers(batches), batches, func(i int) { f(i*size, min((i+1)*size, n)) })
+}
 
 // coarse merges regions with similar costs per channel. The input histograms
 // stay intact.
@@ -165,11 +184,11 @@ func mergeBest(groups []*histogram) []*histogram {
 		sum := groups[a].cost + groups[b].cost
 		savings[a*n+b] = sum - groups[a].mergedCost(groups[b], sum)
 	}
-	for a := range groups {
+	par.Do(par.Workers(n/16), n, func(a int) {
 		for b := a + 1; b < n; b++ {
 			compare(a, b)
 		}
-	}
+	})
 	for {
 		bestA, bestB, best := 0, 0, float32(0)
 		for a, g := range groups {

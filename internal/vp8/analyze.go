@@ -1,57 +1,77 @@
 package vp8
 
-import "github.com/akazwz/webp/internal/dsp"
+import (
+	"sync"
+
+	"github.com/akazwz/webp/internal/dsp"
+	"github.com/akazwz/webp/internal/par"
+)
 
 // analyze measures how well each macroblock compresses and groups them into
 // segments, so that bits go where artifacts would be visible.
 func (e *encoder) analyze() {
+	var mu sync.Mutex
 	var histogram [256]int
 	sumUV := 0
-	pic := e.pic
-	stY, stC := pic.Stride(), pic.Stride()/2
-	for e.y = 0; e.y < e.mbH; e.y++ {
-		e.startRow()
-		for e.x = 0; e.x < e.mbW; e.x++ {
-			// Predict from the source, for lack of a reconstruction.
-			e.load()
-			if e.y > 0 {
-				copy(e.topY[16*e.x:][:16], pic.Y[(16*e.y-1)*stY+16*e.x:])
-				copy(e.topU[8*e.x:][:8], pic.U[(8*e.y-1)*stC+8*e.x:])
-				copy(e.topV[8*e.x:][:8], pic.V[(8*e.y-1)*stC+8*e.x:])
-			}
-			const modes = modeTM + 1
-			e.predictLuma(modes)
-			e.predictChroma(modes)
-			luma, chroma := 0, 0
-			for mode := range modes {
-				luma = max(luma, e.spread(e.src[:], e.pred[pred16[mode]:], 16))
-				chroma = max(chroma, e.spread(e.src[offU:], e.pred[predC[mode]:], 8))
-			}
-			alpha := clamp(255-(3*luma+chroma+2)>>2, 0, 255)
-			e.mb.alpha = uint8(alpha)
-			histogram[alpha]++
+	par.Each(par.Workers(len(e.mbs)/minMBsPerWorker), e.mbH, func() func(y int) {
+		w := e.newMBEncoder()
+		return func(y int) {
+			chroma := w.analyzeRow(y)
+			mu.Lock()
+			defer mu.Unlock()
 			sumUV += chroma
-
-			for y := 0; y < 16; y++ {
-				e.leftY[1+y] = e.src[y*stride+15]
-			}
-			for y := 0; y < 8; y++ {
-				e.leftU[1+y] = e.src[y*stride+offU+7]
-				e.leftV[1+y] = e.src[y*stride+offV+7]
-			}
-			e.leftY[0], e.leftU[0], e.leftV[0] = 127, 127, 127
-			if e.y > 0 {
-				e.leftY[0], e.leftU[0], e.leftV[0] = e.topY[16*e.x+15], e.topU[8*e.x+7], e.topV[8*e.x+7]
+			for i := range e.mbs[y*e.mbW:][:e.mbW] {
+				histogram[e.mbs[y*e.mbW+i].alpha]++
 			}
 		}
-	}
+	})
 	e.alphaUV = sumUV / len(e.mbs)
 	e.assignSegments(&histogram)
 }
 
+// analyzeRow sets the alpha values of a row. It returns the sum of those of
+// chroma alone.
+func (e *mbEncoder) analyzeRow(y int) int {
+	pic := e.pic
+	stY, stC := pic.Stride(), pic.Stride()/2
+	e.startRow(y)
+	if y > 0 {
+		// Predict from the source, for lack of a reconstruction.
+		e.topY = pic.Y[(16*y-1)*stY:][:stY]
+		e.topU, e.topV = pic.U[(8*y-1)*stC:][:stC], pic.V[(8*y-1)*stC:][:stC]
+	}
+	sumUV := 0
+	for e.x = 0; e.x < e.mbW; e.x++ {
+		e.load()
+		const modes = modeTM + 1
+		e.predictLuma(modes)
+		e.predictChroma(modes)
+		luma, chroma := 0, 0
+		for mode := range modes {
+			luma = max(luma, e.spread(e.src[:], e.pred[pred16[mode]:], 16))
+			chroma = max(chroma, e.spread(e.src[offU:], e.pred[predC[mode]:], 8))
+		}
+		e.mb.alpha = uint8(clamp(255-(3*luma+chroma+2)>>2, 0, 255))
+		sumUV += chroma
+
+		for y := 0; y < 16; y++ {
+			e.leftY[1+y] = e.src[y*stride+15]
+		}
+		for y := 0; y < 8; y++ {
+			e.leftU[1+y] = e.src[y*stride+offU+7]
+			e.leftV[1+y] = e.src[y*stride+offV+7]
+		}
+		e.leftY[0], e.leftU[0], e.leftV[0] = 127, 127, 127
+		if y > 0 {
+			e.leftY[0], e.leftU[0], e.leftV[0] = e.topY[16*e.x+15], e.topU[8*e.x+7], e.topV[8*e.x+7]
+		}
+	}
+	return sumUV
+}
+
 // spread is high if the coefficients of the residuals spread far relative to
 // their main peak.
-func (e *encoder) spread(src, pred []byte, rows int) int {
+func (e *mbEncoder) spread(src, pred []byte, rows int) int {
 	if dsp.SSE16(src, pred, rows) == 0 {
 		return 0
 	}

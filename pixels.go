@@ -6,13 +6,24 @@ import (
 	"image/color"
 	"math"
 	"sync"
+	"sync/atomic"
 
 	"github.com/akazwz/webp/internal/dsp"
+	"github.com/akazwz/webp/internal/par"
 	"github.com/akazwz/webp/internal/vp8"
 )
 
+// forEachBand calls f for bands of rows that cover an image, some of them at the
+// same time. Bands start at even rows.
+func forEachBand(w, h int, f func(from, to int)) {
+	rows := (max(1<<15/w, 1) + 1) &^ 1
+	bands := (h + rows - 1) / rows
+	par.Do(par.Workers(bands), bands, func(i int) { f(i*rows, min((i+1)*rows, h)) })
+}
+
 // rowReader returns a function that stores row y of m as non-premultiplied
-// RGBA. Rows and columns count from the top left corner.
+// RGBA. Rows and columns count from the top left corner. For the types of the
+// image package, several goroutines can call the function.
 func rowReader(m image.Image) func(y int, dst []byte) {
 	b := m.Bounds()
 	w := b.Dx()
@@ -116,61 +127,67 @@ func newPicture(m image.Image) (*vp8.Picture, []byte) {
 	if !isOpaque(m) {
 		alpha = make([]byte, w*h)
 	}
-	opaque := true
+	var transparent atomic.Bool
 	read := rowReader(m)
 	tables := gammaTables()
 	stride := p.Stride()
 	even := (w + 1) &^ 1
-	rows := make([]byte, 8*even)
-	for y := 0; y < h; y += 2 {
-		r0, r1 := rows[:4*even], rows[4*even:]
-		read(y, r0)
-		if y+1 < h {
-			read(y+1, r1)
-		} else {
-			copy(r1, r0)
-		}
-		if w != even {
-			copy(r0[4*w:], r0[4*w-4:4*w])
-			copy(r1[4*w:], r1[4*w-4:4*w])
-		}
-		for i, row := range [2][]byte{r0, r1} {
-			if y+i >= h {
-				break
-			}
-			out := p.Y[(y+i)*stride:][:w]
-			dsp.Luma(out, row)
-			if alpha != nil {
-				a := alpha[(y+i)*w:][:w]
-				for x := range a {
-					a[x] = row[4*x+3]
-					opaque = opaque && a[x] == 255
-				}
-			}
-		}
-		u, v := p.U[y/2*stride/2:][:even/2], p.V[y/2*stride/2:][:even/2]
-		for x := range u {
-			a, b := r0[8*x:][:8], r1[8*x:][:8]
-			var c [3]int
-			weight := int(a[3]) + int(a[7]) + int(b[3]) + int(b[7])
-			if weight == 4*255 || weight == 0 {
-				for i := range c {
-					sum := int(tables.linear[a[i]]) + int(tables.linear[a[4+i]]) +
-						int(tables.linear[b[i]]) + int(tables.linear[b[4+i]])
-					c[i] = int(tables.sample[(sum+2)>>2&4095])
-				}
+	forEachBandOf(m, func(from, to int) {
+		opaque := true
+		rows := make([]byte, 8*even)
+		for y := from; y < to; y += 2 {
+			r0, r1 := rows[:4*even], rows[4*even:]
+			read(y, r0)
+			if y+1 < h {
+				read(y+1, r1)
 			} else {
-				// Transparent pixels must not bleed into visible ones.
-				for i := range c {
-					sum := int(tables.linear[a[i]])*int(a[3]) + int(tables.linear[a[4+i]])*int(a[7]) +
-						int(tables.linear[b[i]])*int(b[3]) + int(tables.linear[b[4+i]])*int(b[7])
-					c[i] = int(tables.sample[(sum+weight/2)/weight&4095])
+				copy(r1, r0)
+			}
+			if w != even {
+				copy(r0[4*w:], r0[4*w-4:4*w])
+				copy(r1[4*w:], r1[4*w-4:4*w])
+			}
+			for i, row := range [2][]byte{r0, r1} {
+				if y+i >= h {
+					break
+				}
+				out := p.Y[(y+i)*stride:][:w]
+				dsp.Luma(out, row)
+				if alpha != nil {
+					a := alpha[(y+i)*w:][:w]
+					for x := range a {
+						a[x] = row[4*x+3]
+						opaque = opaque && a[x] == 255
+					}
 				}
 			}
-			u[x], v[x] = chroma(c[0], c[1], c[2])
+			u, v := p.U[y/2*stride/2:][:even/2], p.V[y/2*stride/2:][:even/2]
+			for x := range u {
+				a, b := r0[8*x:][:8], r1[8*x:][:8]
+				var c [3]int
+				weight := int(a[3]) + int(a[7]) + int(b[3]) + int(b[7])
+				if weight == 4*255 || weight == 0 {
+					for i := range c {
+						sum := int(tables.linear[a[i]]) + int(tables.linear[a[4+i]]) +
+							int(tables.linear[b[i]]) + int(tables.linear[b[4+i]])
+						c[i] = int(tables.sample[(sum+2)>>2&4095])
+					}
+				} else {
+					// Transparent pixels must not bleed into visible ones.
+					for i := range c {
+						sum := int(tables.linear[a[i]])*int(a[3]) + int(tables.linear[a[4+i]])*int(a[7]) +
+							int(tables.linear[b[i]])*int(b[3]) + int(tables.linear[b[4+i]])*int(b[7])
+						c[i] = int(tables.sample[(sum+weight/2)/weight&4095])
+					}
+				}
+				u[x], v[x] = chroma(c[0], c[1], c[2])
+			}
 		}
-	}
-	if opaque {
+		if !opaque {
+			transparent.Store(true)
+		}
+	})
+	if !transparent.Load() {
 		alpha = nil
 	} else {
 		hideTransparent(p, alpha)
@@ -236,6 +253,18 @@ func hideTransparent(p *vp8.Picture, alpha []byte) {
 	}
 }
 
+// forEachBandOf is forEachBand for the rows of m. If its type is not known, there
+// is a single band, as its methods may not support being called concurrently.
+func forEachBandOf(m image.Image, f func(from, to int)) {
+	switch m.(type) {
+	case *image.NRGBA, *image.RGBA, *image.Gray, *image.Paletted, *image.YCbCr, *image.NYCbCrA,
+		*image.NRGBA64, *image.RGBA64, *image.Gray16, *image.CMYK, *image.Uniform:
+		forEachBand(m.Bounds().Dx(), m.Bounds().Dy(), f)
+	default:
+		f(0, m.Bounds().Dy())
+	}
+}
+
 func isOpaque(m image.Image) bool {
 	o, ok := m.(interface{ Opaque() bool })
 	return ok && o.Opaque()
@@ -245,15 +274,17 @@ func isOpaque(m image.Image) bool {
 func packedPixels(m image.Image) []uint32 {
 	w, h := m.Bounds().Dx(), m.Bounds().Dy()
 	pix := make([]uint32, w*h)
-	row := make([]byte, 4*w)
 	read := rowReader(m)
-	for y := range h {
-		read(y, row)
-		for x := range pix[y*w:][:w] {
-			p := binary.BigEndian.Uint32(row[4*x:])
-			pix[y*w+x] = p>>8 | p<<24
+	forEachBandOf(m, func(from, to int) {
+		row := make([]byte, 4*w)
+		for y := from; y < to; y++ {
+			read(y, row)
+			for x := range pix[y*w:][:w] {
+				p := binary.BigEndian.Uint32(row[4*x:])
+				pix[y*w+x] = p>>8 | p<<24
+			}
 		}
-	}
+	})
 	return pix
 }
 
@@ -275,55 +306,43 @@ func toNRGBA(p *vp8.Picture, alpha []byte) *image.NRGBA {
 	m := image.NewNRGBA(image.Rect(0, 0, w, h))
 	cw, ch := (w+1)/2, (h+1)/2
 	stride := p.Stride()
-	us, vs := make([]int32, cw), make([]int32, cw)
-	for y := range h {
-		// The closest chroma samples weigh three times as much as the second
-		// closest, in both directions.
-		near := y / 2
-		far := min(max(near-1+y&1*2, 0), ch-1)
-		u0, u1 := p.U[near*stride/2:][:cw], p.U[far*stride/2:][:cw]
-		v0, v1 := p.V[near*stride/2:][:cw], p.V[far*stride/2:][:cw]
-		for x := range us {
-			us[x], vs[x] = 3*int32(u0[x])+int32(u1[x]), 3*int32(v0[x])+int32(v1[x])
-		}
-		row, out := p.Y[y*stride:][:w], m.Pix[y*m.Stride:][:4*w]
-		for x, l := range row {
-			near := x / 2
-			far := min(max(near-1+x&1*2, 0), cw-1)
-			u, v := (3*us[near]+us[far]+8)>>4, (3*vs[near]+vs[far]+8)>>4
-			// BT.601 limited range with 14 fractional bits, in two steps.
-			l := int32(l) * 19077 >> 8
-			q := out[4*x:][:4]
-			q[0] = clampFixed(l + v*26149>>8 - 14234)
-			q[1] = clampFixed(l - u*6419>>8 - v*13320>>8 + 8708)
-			q[2] = clampFixed(l + u*33050>>8 - 17685)
-			q[3] = 255
-		}
-		if alpha != nil {
-			for x, a := range alpha[y*w:][:w] {
-				out[4*x+3] = a
+	forEachBand(w, h, func(from, to int) {
+		us, vs := make([]int32, cw), make([]int32, cw)
+		for y := from; y < to; y++ {
+			// The closest chroma samples weigh three times as much as the second
+			// closest, in both directions.
+			near := y / 2
+			far := min(max(near-1+y&1*2, 0), ch-1)
+			u0, u1 := p.U[near*stride/2:][:cw], p.U[far*stride/2:][:cw]
+			v0, v1 := p.V[near*stride/2:][:cw], p.V[far*stride/2:][:cw]
+			for x := range us {
+				us[x], vs[x] = 3*int32(u0[x])+int32(u1[x]), 3*int32(v0[x])+int32(v1[x])
+			}
+			row, out := p.Y[y*stride:][:w], m.Pix[y*m.Stride:][:4*w]
+			for x, l := range row {
+				near := x / 2
+				far := min(max(near-1+x&1*2, 0), cw-1)
+				u, v := (3*us[near]+us[far]+8)>>4, (3*vs[near]+vs[far]+8)>>4
+				// BT.601 limited range with 14 fractional bits, in two steps.
+				l := int32(l) * 19077 >> 8
+				q := out[4*x:][:4]
+				q[0] = clampFixed(l + v*26149>>8 - 14234)
+				q[1] = clampFixed(l - u*6419>>8 - v*13320>>8 + 8708)
+				q[2] = clampFixed(l + u*33050>>8 - 17685)
+				q[3] = 255
+			}
+			if alpha != nil {
+				for x, a := range alpha[y*w:][:w] {
+					out[4*x+3] = a
+				}
 			}
 		}
-	}
+	})
 	return m
 }
 
 // clampFixed rounds a number with 6 fractional bits down to a byte.
 func clampFixed(v int32) byte { return byte(min(max(v>>6, 0), 255)) }
-
-func toYCbCr(p *vp8.Picture) *image.YCbCr {
-	w, h := p.Width, p.Height
-	m := &image.YCbCr{
-		Y: p.Y, Cb: p.U, Cr: p.V,
-		YStride: p.Stride(), CStride: p.Stride() / 2,
-		SubsampleRatio: image.YCbCrSubsampleRatio420,
-		Rect:           image.Rect(0, 0, w, h),
-	}
-	dsp.ExpandLuma(m.Y)
-	dsp.ExpandChroma(m.Cb)
-	dsp.ExpandChroma(m.Cr)
-	return m
-}
 
 // fromYCbCr copies the planes of a 4:2:0 image without a detour through RGB.
 func fromYCbCr(p *vp8.Picture, m *image.YCbCr) bool {

@@ -36,12 +36,12 @@ func newLoopFilter(level, sharpness int) loopFilter {
 }
 
 // filterRow filters a row of macroblocks.
-func (d *decoder) filterRow(y int) {
+func (d *decoder) filterRow(mbs []decodedMB, y int) {
 	p := d.pic
 	stY := p.Stride()
 	stC := stY / 2
-	for x := range d.mbs {
-		f := &d.mbs[x].filter
+	for x := range mbs {
+		f := &mbs[x].filter
 		if f.limit == 0 {
 			continue
 		}

@@ -73,7 +73,7 @@ func (f *frame) decode() (*image.NRGBA, error) {
 	if f.lossless {
 		return f.decodeLossless()
 	}
-	pic, alpha, err := f.decodeLossy()
+	pic, alpha, err := f.decodeLossy(nil)
 	if err != nil {
 		return nil, err
 	}

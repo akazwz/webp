@@ -3,6 +3,7 @@ package vp8
 import (
 	"errors"
 	"math/bits"
+	"runtime"
 
 	"github.com/akazwz/webp/internal/dsp"
 )
@@ -41,6 +42,7 @@ func firstPartition(data []byte) int { return int(data[0])>>5 | int(data[1])<<3 
 
 type decoder struct {
 	pic        *Picture
+	finish     func(luma, u, v []byte)
 	mbW, mbH   int
 	r          boolReader    // first partition
 	partitions [8]boolReader // coefficients
@@ -61,12 +63,14 @@ type decoder struct {
 	leftModes [4]uint8
 	topCtx    []contexts
 	leftCtx   contexts
-	mbs       []decodedMB // of the current row
+	work      [workLen]byte
+}
 
+// A residual holds the dequantized coefficients of a macroblock.
+type residual struct {
 	coeffs [6][4]block // four rows of luma, two of U, U, V, V
 	nzRows [6]uint8    // a bit per block with coefficients
 	acRows [4]uint8    // a bit per luma block with more than the first one
-	work   [workLen]byte
 }
 
 type decoderQuant struct{ y1, y2, uv [2]int32 }
@@ -80,8 +84,10 @@ type decodedMB struct {
 	skip    bool
 }
 
-// Decode decodes a frame.
-func Decode(data []byte) (*Picture, error) {
+// Decode decodes a frame. It calls finish, unless that is nil, for ranges of rows
+// that together cover the planes, once nothing else accesses them. The rows count
+// macroblocks, but for the filter's sake they end a few samples early.
+func Decode(data []byte, finish func(luma, u, v []byte)) (*Picture, error) {
 	width, height, err := DecodeConfig(data, int64(len(data)))
 	if err != nil {
 		return nil, err
@@ -91,7 +97,7 @@ func Decode(data []byte) (*Picture, error) {
 	if first >= len(data) {
 		return nil, errTruncated
 	}
-	d := &decoder{r: newBoolReader(data[:first])}
+	d := &decoder{r: newBoolReader(data[:first]), finish: finish}
 	if !d.r.valid() {
 		return nil, errFormat
 	}
@@ -102,27 +108,61 @@ func Decode(data []byte) (*Picture, error) {
 	d.mbW, d.mbH = d.pic.mbW(), d.pic.mbH()
 	d.topModes = make([]uint8, 4*d.mbW)
 	d.topCtx = make([]contexts, d.mbW)
-	d.mbs = make([]decodedMB, d.mbW)
+	if d.mbW*d.mbH >= minParallelMBs && runtime.GOMAXPROCS(0) > 1 {
+		err = d.decodeParallel()
+	} else {
+		err = d.decodeRows()
+	}
+	if err != nil {
+		return nil, err
+	}
+	return d.pic, nil
+}
 
+// decodeRows decodes the macroblocks one after the other.
+func (d *decoder) decodeRows() error {
 	// Prediction uses unfiltered samples of the row above, so filtering lags
 	// behind and saved rows stand in for the picture.
 	top := newTopRow(d.mbW)
+	mbs := make([]decodedMB, d.mbW)
+	var res residual
 	for y := range d.mbH {
-		d.leftModes, d.leftCtx = [4]uint8{}, contexts{}
-		r := &d.partitions[y&(d.numParts-1)]
-		for x := range d.mbs {
-			d.readModes(x)
-			d.readCoefficients(r, x)
-			d.reconstruct(x, y, top)
+		r := d.startRow(y)
+		for x := range mbs {
+			d.readModes(&mbs[x], x)
+			d.readCoefficients(r, &mbs[x], &res, x)
+			d.reconstruct(&mbs[x], &res, x, y, top)
 		}
 		if d.r.overrun() || r.overrun() {
-			return nil, errTruncated
+			return errTruncated
 		}
-		if d.filtering {
-			d.filterRow(y)
-		}
+		d.finishRow(mbs, y)
 	}
-	return d.pic, nil
+	return nil
+}
+
+// finishRow does what is left to do after reconstructing a row.
+func (d *decoder) finishRow(mbs []decodedMB, y int) {
+	if d.filtering {
+		d.filterRow(mbs, y)
+	}
+	if d.finish == nil {
+		return
+	}
+	// Filtering the next row accesses up to four rows of samples in this one.
+	from, to := max(16*y-8, 0), 16*y+8
+	if y == d.mbH-1 {
+		to = 16 * d.mbH
+	}
+	p, stride := d.pic, d.pic.Stride()
+	from, to = from*stride, to*stride
+	d.finish(p.Y[from:to], p.U[from/4:to/4], p.V[from/4:to/4])
+}
+
+// startRow returns the reader for the coefficients of a row.
+func (d *decoder) startRow(y int) *boolReader {
+	d.leftModes, d.leftCtx = [4]uint8{}, contexts{}
+	return &d.partitions[y&(d.numParts-1)]
 }
 
 func (d *decoder) header(rest []byte) error {
@@ -246,8 +286,8 @@ func (d *decoder) header(rest []byte) error {
 	return nil
 }
 
-func (d *decoder) readModes(x int) {
-	r, mb := &d.r, &d.mbs[x]
+func (d *decoder) readModes(mb *decodedMB, x int) {
+	r := &d.r
 	mb.segment = 0
 	if d.updateMap {
 		if r.get(d.treeProbs[0]) {
@@ -336,15 +376,14 @@ func readMode4(r *boolReader, p *[9]uint8) uint8 {
 }
 
 // readCoefficients reads the levels of a macroblock and dequantizes them.
-func (d *decoder) readCoefficients(r *boolReader, x int) {
-	mb := &d.mbs[x]
+func (d *decoder) readCoefficients(r *boolReader, mb *decodedMB, res *residual, x int) {
 	top, left := &d.topCtx[x], &d.leftCtx
 	inner := 0
 	if mb.is4x4 {
 		inner = 1
 	}
 	mb.filter = d.filters[mb.segment][inner]
-	d.nzRows, d.acRows = [6]uint8{}, [4]uint8{}
+	res.nzRows, res.acRows = [6]uint8{}, [4]uint8{}
 	if mb.skip {
 		dcTop, dcLeft := top[contextDC], left[contextDC]
 		*top, *left = contexts{}, contexts{}
@@ -354,7 +393,7 @@ func (d *decoder) readCoefficients(r *boolReader, x int) {
 		mb.filter.inner = mb.is4x4
 		return
 	}
-	d.coeffs = [6][4]block{}
+	res.coeffs = [6][4]block{}
 	q := &d.quant[mb.segment]
 	typ, first := typeI4, 0
 	any := uint8(0)
@@ -366,9 +405,9 @@ func (d *decoder) readCoefficients(r *boolReader, x int) {
 			any = 1
 			inverseWHT(&dc, &out)
 			for i, v := range out {
-				d.coeffs[i>>2][i&3][0] = v
+				res.coeffs[i>>2][i&3][0] = v
 				if v != 0 {
-					d.nzRows[i>>2] |= 1 << (i & 3)
+					res.nzRows[i>>2] |= 1 << (i & 3)
 				}
 			}
 		}
@@ -376,20 +415,20 @@ func (d *decoder) readCoefficients(r *boolReader, x int) {
 	}
 	for by := range 4 {
 		for bx := range 4 {
-			end := d.readBlock(r, typ, top[bx]+left[by], &q.y1, first, &d.coeffs[by][bx])
+			end := d.readBlock(r, typ, top[bx]+left[by], &q.y1, first, &res.coeffs[by][bx])
 			nz := uint8(min(end, 1))
-			d.acRows[by] |= uint8(min(end>>1, 1)) << bx
+			res.acRows[by] |= uint8(min(end>>1, 1)) << bx
 			top[bx], left[by] = nz, nz
-			d.nzRows[by] |= nz << bx
+			res.nzRows[by] |= nz << bx
 		}
-		any |= d.nzRows[by]
+		any |= res.nzRows[by]
 	}
 	for c := 0; c < 4; c += 2 {
 		for by := range 2 {
 			for bx := range 2 {
-				nz := uint8(min(d.readBlock(r, typeChroma, top[4+c+bx]+left[4+c+by], &q.uv, 0, &d.coeffs[4+by][c+bx]), 1))
+				nz := uint8(min(d.readBlock(r, typeChroma, top[4+c+bx]+left[4+c+by], &q.uv, 0, &res.coeffs[4+by][c+bx]), 1))
 				top[4+c+bx], left[4+c+by] = nz, nz
-				d.nzRows[4+by] |= nz << (c + bx)
+				res.nzRows[4+by] |= nz << (c + bx)
 				any |= nz
 			}
 		}
@@ -565,8 +604,7 @@ func newTopRow(mbW int) *topRow {
 }
 
 // reconstruct predicts a macroblock, adds the residuals and stores it.
-func (d *decoder) reconstruct(x, y int, top *topRow) {
-	mb := &d.mbs[x]
+func (d *decoder) reconstruct(mb *decodedMB, res *residual, x, y int, top *topRow) {
 	out := d.work[:]
 	stY := d.pic.Stride()
 	stC := stY / 2
@@ -595,22 +633,22 @@ func (d *decoder) reconstruct(x, y int, top *topRow) {
 	}
 
 	if mb.is4x4 {
-		d.predictBlocks(mb, x, top, topY, leftY, cornerY)
+		d.predictBlocks(mb, res, x, top, topY, leftY, cornerY)
 	} else {
 		predictMode(out, topY, leftY, cornerY, 16, int(mb.modes[0]))
-		for i, nz := range d.nzRows[:4] {
+		for i, nz := range res.nzRows[:4] {
 			if nz != 0 {
 				row := out[4*i*stride:]
-				dsp.InverseDCT4(row, &d.coeffs[i], row)
+				dsp.InverseDCT4(row, &res.coeffs[i], row)
 			}
 		}
 	}
 	predictMode(out[offU:], topU, leftU, cornerU, 8, int(mb.modeUV))
 	predictMode(out[offV:], topV, leftV, cornerV, 8, int(mb.modeUV))
-	for i, nz := range d.nzRows[4:] {
+	for i, nz := range res.nzRows[4:] {
 		if nz != 0 {
 			row := out[4*i*stride+offU:]
-			dsp.InverseDCT4(row, &d.coeffs[4+i], row)
+			dsp.InverseDCT4(row, &res.coeffs[4+i], row)
 		}
 	}
 
@@ -628,7 +666,7 @@ func (d *decoder) reconstruct(x, y int, top *topRow) {
 }
 
 // predictBlocks reconstructs luma with a mode for each 4x4 block.
-func (d *decoder) predictBlocks(mb *decodedMB, x int, top *topRow, topY, leftY []byte, corner byte) {
+func (d *decoder) predictBlocks(mb *decodedMB, res *residual, x int, top *topRow, topY, leftY []byte, corner byte) {
 	var b i4Border
 	b.init(topY, leftY, corner)
 	if topY != nil && x+1 < d.mbW {
@@ -638,9 +676,9 @@ func (d *decoder) predictBlocks(mb *decodedMB, x int, top *topRow, topY, leftY [
 	for i, mode := range mb.modes {
 		p := out[4*(i>>2)*stride+4*(i&3):]
 		dsp.Predict4(p, b.block(i), int(mode))
-		if d.nzRows[i>>2]>>(i&3)&1 != 0 {
-			c := &d.coeffs[i>>2][i&3]
-			if d.acRows[i>>2]>>(i&3)&1 != 0 {
+		if res.nzRows[i>>2]>>(i&3)&1 != 0 {
+			c := &res.coeffs[i>>2][i&3]
+			if res.acRows[i>>2]>>(i&3)&1 != 0 {
 				dsp.InverseDCT(p, c)
 			} else {
 				addDC(p, (int(c[0])+4)>>3)

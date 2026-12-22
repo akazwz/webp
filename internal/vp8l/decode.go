@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/akazwz/webp/internal/dsp"
+	"github.com/akazwz/webp/internal/par"
 )
 
 var (
@@ -79,18 +80,10 @@ func DecodeRaw(data []byte, width, height int, emit func(rows []uint32)) error {
 		}
 		transforms = append(transforms, t)
 	}
-	pix, err := d.image(w, height, true)
-	if err != nil {
-		return err
-	}
-	defer buffers.Put(&pix)
-
 	// Undo all transforms for a few rows before going on to the next ones, so
 	// that they stay in the processor's cache.
-	const band = 16
 	var above, wide []uint32
-	for y := 0; y < height; y += band {
-		rows := pix[y*w : min(y+band, height)*w]
+	undo := func(rows []uint32, y int) {
 		for i := len(transforms) - 1; i >= 0; i-- {
 			t := &transforms[i]
 			switch t.kind {
@@ -106,15 +99,64 @@ func DecodeRaw(data []byte, width, height int, emit func(rows []uint32)) error {
 				dsp.AddGreen(rows)
 			case transformPalette:
 				if t.bits > 0 && wide == nil {
-					wide = make([]uint32, band*t.width)
+					wide = make([]uint32, bandRows*t.width)
 				}
 				rows = t.undoPalette(rows, wide)
 			}
 		}
 		emit(rows)
 	}
+
+	if w*height < minParallelPixels || par.Workers(2) == 1 {
+		pix, err := d.image(w, height, true)
+		if err != nil {
+			return err
+		}
+		defer buffers.Put(&pix)
+		for y := 0; y < height; y += bandRows {
+			undo(pix[y*w:min(y+bandRows, height)*w], y)
+		}
+		return nil
+	}
+
+	// Another goroutine undoes the transforms while the rows below are being
+	// decoded. As those may copy from the rows above, it works on copies.
+	type band struct {
+		rows []uint32
+		y    int
+	}
+	bands := make(chan band, height/bandRows+1) // never blocks
+	var stage par.Group
+	stage.Go(func() {
+		buf := make([]uint32, bandRows*w)
+		for b := range bands {
+			undo(buf[:copy(buf, b.rows)], b.y)
+		}
+	})
+	next := 0 // the first row not handed over
+	d.progress = func(pix []uint32, y int) {
+		for next < height && min(next+bandRows, height) <= y {
+			end := min(next+bandRows, height)
+			bands <- band{pix[next*w : end*w], next}
+			next = end
+		}
+	}
+	pix, err := d.image(w, height, true)
+	close(bands)
+	stage.Wait()
+	if err != nil {
+		return err
+	}
+	buffers.Put(&pix)
 	return nil
 }
+
+const (
+	bandRows = 16
+	// Smaller images are decoded by a single goroutine, as starting another one
+	// takes longer than it saves.
+	minParallelPixels = 1 << 15
+)
 
 // buffers has the memory of former images. Using it again saves clearing it,
 // as pixels are written before anything reads them.
@@ -131,6 +173,9 @@ type decoder struct {
 	r       bitReader
 	sub     []uint32 // the second level of all code tables
 	symbols [numLiterals + numLengthCodes + 1<<maxCacheBits]uint16
+
+	// progress, if not nil, is told how many rows of the main image are done.
+	progress func(pix []uint32, rows int)
 }
 
 // A group holds the five prefix codes used for a region of the image.
@@ -243,13 +288,17 @@ func (d *decoder) image(width, height int, isMain bool) ([]uint32, error) {
 	} else {
 		pix = make([]uint32, width*height)
 	}
-	if err := d.pixels(pix, width, cacheBits, regionBits, regions, groups); err != nil {
+	progress := d.progress
+	if !isMain {
+		progress = nil
+	}
+	if err := d.pixels(pix, width, cacheBits, regionBits, regions, groups, progress); err != nil {
 		return nil, err
 	}
 	return pix, nil
 }
 
-func (d *decoder) pixels(pix []uint32, width, cacheBits, regionBits int, regions []uint32, groups []*group) error {
+func (d *decoder) pixels(pix []uint32, width, cacheBits, regionBits int, regions []uint32, groups []*group, progress func([]uint32, int)) error {
 	var cache []uint32
 	if cacheBits > 0 {
 		cache = make([]uint32, 1<<cacheBits)
@@ -376,6 +425,9 @@ func (d *decoder) pixels(pix []uint32, width, cacheBits, regionBits int, regions
 			x %= width
 			if pos-int(n>>3) > len(data) {
 				return errTruncated
+			}
+			if progress != nil {
+				progress(pix, y)
 			}
 		}
 	}

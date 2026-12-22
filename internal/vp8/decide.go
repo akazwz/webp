@@ -51,7 +51,7 @@ const (
 	flatPenalty = 140
 )
 
-func (e *encoder) chooseModes() {
+func (e *mbEncoder) chooseModes() {
 	e.predictLuma(numModes)
 	e.predictChroma(numModes)
 	if e.opts.Effort == EffortFast {
@@ -66,7 +66,7 @@ func (e *encoder) chooseModes() {
 // acMask selects all but the first level of four blocks.
 const acMask = 0xfffefffefffefffe
 
-func (e *encoder) isFlatSource() bool {
+func (e *mbEncoder) isFlatSource() bool {
 	v := e.src[0]
 	for y := 0; y < 16; y++ {
 		for _, p := range e.src[y*stride:][:16] {
@@ -78,7 +78,7 @@ func (e *encoder) isFlatSource() bool {
 	return true
 }
 
-func (e *encoder) textures(p []byte, out *[4][4]int32) {
+func (e *mbEncoder) textures(p []byte, out *[4][4]int32) {
 	for y := range out {
 		dsp.Texture4(p[4*y*stride:], &out[y])
 	}
@@ -88,7 +88,7 @@ func textureLoss(a, b int32) int64 {
 	return int64(max(a-b, b-a) >> 5)
 }
 
-func (e *encoder) choose16() {
+func (e *mbEncoder) choose16() {
 	seg := e.seg
 	var srcTexture, texture [4][4]int32
 	e.textures(e.src[:], &srcTexture)
@@ -141,7 +141,8 @@ func (e *encoder) choose16() {
 	if best.nz&(1<<24|0xffff) == 1<<24 && best.distortion > seg.minDistortion {
 		for _, i := range [3]int{1, 2, 4} {
 			v := int(best.dc[i])
-			seg.maxEdge = max(seg.maxEdge, v, -v)
+			edge := &e.maxEdge[e.mb.segment]
+			*edge = max(*edge, v, -v)
 		}
 	}
 }
@@ -149,7 +150,7 @@ func (e *encoder) choose16() {
 // exactMode returns the first mode that predicts the source without error, or
 // -1. Usually that is an area of a single color, where trying anything else
 // would be a waste of time.
-func (e *encoder) exactMode(src []byte, preds []int, rows int) int {
+func (e *mbEncoder) exactMode(src []byte, preds []int, rows int) int {
 	for mode, o := range preds[:e.numModes] {
 		if dsp.SSE16(src, e.pred[o:], rows) == 0 {
 			return mode
@@ -159,10 +160,10 @@ func (e *encoder) exactMode(src []byte, preds []int, rows int) int {
 }
 
 // swapOut makes the luma in tmp the best reconstruction.
-func (e *encoder) swapOut() { e.out, e.tmp = e.tmp, e.out }
+func (e *mbEncoder) swapOut() { e.out, e.tmp = e.tmp, e.out }
 
 // code16 quantizes and reconstructs luma with a 16x16 prediction.
-func (e *encoder) code16(s *modeScore, mode int, dst []byte) {
+func (e *mbEncoder) code16(s *modeScore, mode int, dst []byte) {
 	seg := e.seg
 	pred := e.pred[pred16[mode]:]
 	var c [4][4]block
@@ -211,7 +212,7 @@ func (e *encoder) code16(s *modeScore, mode int, dst []byte) {
 	}
 }
 
-func (e *encoder) cost16(s *modeScore) int {
+func (e *mbEncoder) cost16(s *modeScore) int {
 	top, left := e.topCtx[e.x], e.leftCtx
 	cost := e.blockCost(typeI16DC, 0, int(top[contextDC]+left[contextDC]), &s.dc, s.dcMask, noLimit)
 	for y := range s.luma {
@@ -223,7 +224,7 @@ func (e *encoder) cost16(s *modeScore) int {
 }
 
 // contextCost is blockCost, updating the contexts on both sides.
-func (e *encoder) contextCost(typ, first int, t, l *uint8, levels *block, nonZero uint16) int {
+func (e *mbEncoder) contextCost(typ, first int, t, l *uint8, levels *block, nonZero uint16) int {
 	cost := e.blockCost(typ, first, int(*t+*l), levels, nonZero, noLimit)
 	nz := uint8(min(nonZero, 1))
 	*t, *l = nz, nz
@@ -231,7 +232,7 @@ func (e *encoder) contextCost(typ, first int, t, l *uint8, levels *block, nonZer
 }
 
 // startI4 collects the samples around the macroblock.
-func (e *encoder) startI4() {
+func (e *mbEncoder) startI4() {
 	topY, _, _, _, _, _ := e.neighbors()
 	e.border.init(topY, e.leftY[1:], e.leftY[0])
 	if topY != nil && e.x+1 < e.mbW {
@@ -240,7 +241,7 @@ func (e *encoder) startI4() {
 }
 
 // modeCostsI4 returns the costs of the modes of block i given its neighbors.
-func (e *encoder) modeCostsI4(i int, modes *[16]uint8) *[10]uint16 {
+func (e *mbEncoder) modeCostsI4(i int, modes *[16]uint8) *[10]uint16 {
 	var top, left uint8
 	if i < 4 {
 		top = e.topModes[4*e.x+i]
@@ -256,7 +257,7 @@ func (e *encoder) modeCostsI4(i int, modes *[16]uint8) *[10]uint16 {
 }
 
 // loadI4 repeats block i of the source four times side by side.
-func (e *encoder) loadI4(i int) {
+func (e *mbEncoder) loadI4(i int) {
 	o := 4*(i>>2)*stride + 4*(i&3)
 	for y := 0; y < 4; y++ {
 		p := e.src[o+y*stride:][:4]
@@ -275,7 +276,7 @@ func copy4x4(dst, src []byte) {
 
 // choose4 tries individual modes for the 4x4 blocks, and keeps them if that
 // beats the 16x16 mode in e.score.
-func (e *encoder) choose4() {
+func (e *mbEncoder) choose4() {
 	if e.maxI4Bits == 0 {
 		return
 	}
@@ -379,7 +380,7 @@ func (e *encoder) choose4() {
 
 // promisingModes returns the 4x4 modes whose predictions come closest to the
 // source.
-func (e *encoder) promisingModes(pred []byte, modeCosts *[10]uint16) (best [4]int) {
+func (e *mbEncoder) promisingModes(pred []byte, modeCosts *[10]uint16) (best [4]int) {
 	var sse [3][4]int32
 	for g := range sse {
 		dsp.SSE4(e.src4[:], pred[g>>1*4*stride+g&1*16:], &sse[g])
@@ -400,7 +401,7 @@ func (e *encoder) promisingModes(pred []byte, modeCosts *[10]uint16) (best [4]in
 	return best
 }
 
-func (e *encoder) chooseChroma() {
+func (e *mbEncoder) chooseChroma() {
 	seg, s := e.seg, e.trial
 	var bestLevels [2][4]block
 	var bestMask [2]uint64
@@ -450,7 +451,7 @@ func copyChroma(dst, src []byte) {
 	}
 }
 
-func (e *encoder) costChroma(s *modeScore) int {
+func (e *mbEncoder) costChroma(s *modeScore) int {
 	top, left := e.topCtx[e.x], e.leftCtx
 	cost := 0
 	for c := 0; c < 4; c += 2 {
@@ -464,7 +465,7 @@ func (e *encoder) costChroma(s *modeScore) int {
 }
 
 // codeChroma quantizes and reconstructs both chroma blocks.
-func (e *encoder) codeChroma(s *modeScore, mode int, dst []byte) {
+func (e *mbEncoder) codeChroma(s *modeScore, mode int, dst []byte) {
 	m := &e.seg.uv
 	pred := e.pred[predC[mode]:]
 	var c [2][4]block
@@ -487,7 +488,7 @@ func (e *encoder) codeChroma(s *modeScore, mode int, dst []byte) {
 
 // correctDC spreads the quantization error of the chroma DC coefficients to
 // the neighboring blocks, against banding in smooth gradients.
-func (e *encoder) correctDC(c *[2][4]block, s *modeScore) {
+func (e *mbEncoder) correctDC(c *[2][4]block, s *modeScore) {
 	m := &e.seg.uv
 	quantize := func(v *int16) int {
 		sign, mag := 1, int(*v)
@@ -515,7 +516,7 @@ func (e *encoder) correctDC(c *[2][4]block, s *modeScore) {
 }
 
 // diffuse stores the errors for the macroblocks to the right and below.
-func (e *encoder) diffuse() {
+func (e *mbEncoder) diffuse() {
 	for p, err := range e.score.chromaErr {
 		top, left := &e.topErr[e.x][p], &e.leftErr[p]
 		left[0] = err[0]
@@ -526,7 +527,7 @@ func (e *encoder) diffuse() {
 }
 
 // chooseByError picks the modes whose prediction is closest to the source.
-func (e *encoder) chooseByError() {
+func (e *mbEncoder) chooseByError() {
 	const lambdaI16, lambdaI4, lambdaUV = 106, 11, 120
 	seg, s, mb := e.seg, e.score, e.mb
 	s.nz = 0

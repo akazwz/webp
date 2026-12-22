@@ -6,9 +6,12 @@ import (
 	"hash/crc32"
 	"image"
 	"image/color"
+	"image/color/palette"
 	"image/draw"
 	"io"
 	"os"
+	"reflect"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -265,10 +268,38 @@ func TestLargeImages(t *testing.T) {
 func TestReproducible(t *testing.T) {
 	t.Parallel()
 	m := testimage.WithAlpha(testimage.Photo(400, 300))
-	for i, want := range []uint32{0xd84ff391, 0x5390d238, 0xcc63effd, 0x0c16c5a3, 0x38ca3a76, 0xc5207dd9} {
+	for i, want := range []uint32{0xd84ff391, 0x21da4636, 0x37b09f84, 0x38c95be1, 0x55ab939d, 0x2f6207c4} {
 		o := Options{Lossless: i%2 != 0, Compression: levels[i/2]}
 		if got := crc32.ChecksumIEEE(encode(t, m, &o)); got != want {
 			t.Errorf("%+v: checksum %#08x, want %#08x", o, got, want)
+		}
+	}
+}
+
+// TestProcessors checks that results do not depend on how many goroutines share
+// the work. The images are large enough for all stages to use several.
+func TestProcessors(t *testing.T) {
+	photo := testimage.Photo(660, 430)
+	few := image.NewPaletted(photo.Rect, palette.WebSafe)
+	draw.Draw(few, few.Rect, photo, image.Point{}, draw.Src)
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(0))
+	for _, m := range []image.Image{testimage.WithAlpha(photo), few} {
+		for i := range 2 * len(levels) {
+			o := Options{Lossless: i%2 != 0, Compression: levels[i/2]}
+			var data []byte
+			var decoded image.Image
+			for _, n := range []int{1, 2, 3, 8} {
+				runtime.GOMAXPROCS(n)
+				d := encode(t, m, &o)
+				got := decode(t, d)
+				if n == 1 {
+					data, decoded = d, got
+				} else if !bytes.Equal(d, data) {
+					t.Errorf("%+v: %d processors encode differently", o, n)
+				} else if !reflect.DeepEqual(got, decoded) {
+					t.Errorf("%+v: %d processors decode differently", o, n)
+				}
+			}
 		}
 	}
 }

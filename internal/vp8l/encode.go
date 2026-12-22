@@ -1,6 +1,10 @@
 package vp8l
 
-import "slices"
+import (
+	"slices"
+
+	"github.com/akazwz/webp/internal/par"
+)
 
 // Effort selects how much work the encoder does to shrink the output.
 type Effort int
@@ -30,13 +34,9 @@ func EncodeRaw(pix []uint32, width, height int, effort Effort) []byte {
 	e := &encoder{pix, width, height, effort}
 	colors := palette(pix)
 	plans := e.plans(colors)
-	var best []byte
-	for _, p := range plans {
-		if data := e.encode(p); best == nil || len(data) < len(best) {
-			best = data
-		}
-	}
-	return best
+	results := make([][]byte, len(plans))
+	par.Do(par.Workers(len(plans)), len(plans), func(i int) { results[i] = e.encode(plans[i]) })
+	return slices.MinFunc(results, func(a, b []byte) int { return len(a) - len(b) })
 }
 
 type encoder struct {
@@ -148,12 +148,15 @@ func (e *encoder) plans(colors []uint32) []plan {
 		// Photos and images with few colors are clear cases.
 		if first.colors == nil && first.cost < 4*float32(n) && other.cost < 2*first.cost {
 			s := e.sample()
-			size := func(p plan) int {
+			trials := [2]plan{first.plan, other.plan}
+			var sizes [2]int
+			par.Do(par.Workers(2), 2, func(i int) {
+				p := trials[i]
 				p.tileBits++
 				p.regionBits = min(p.regionBits+2, 9)
-				return len(s.encode(p))
-			}
-			if size(other.plan) < size(first.plan) {
+				sizes[i] = len(s.encode(p))
+			})
+			if sizes[1] < sizes[0] {
 				first = other
 			}
 		}
@@ -257,14 +260,22 @@ func (e *encoder) tokenize(pix []uint32, width, maxCache int) ([]token, int) {
 	case EffortBest:
 		depth, rounds = 256, 3
 	}
-	m := findMatches(pix, width, depth)
-	tokens := greedyTokens(pix, width, m)
+	var m *matches
+	var tokens, alt []token
+	par.Do(par.Workers(1+len(pix)/chunkSize), 2, func(i int) {
+		if i == 0 {
+			m = findMatches(pix, width, depth)
+			tokens = greedyTokens(pix, width, m)
+		} else {
+			alt = rowTokens(pix, width)
+		}
+	})
 	cost := func(ts []token, cacheBits int) float32 {
 		h := countTokens(ts, cacheBits)
 		h.updateCost()
 		return h.cost + extraBitsCost(h)
 	}
-	if alt := rowTokens(pix, width); cost(alt, 0) < cost(tokens, 0) {
+	if cost(alt, 0) < cost(tokens, 0) {
 		tokens = alt
 	}
 	cacheBits, tokens, hits := chooseCache(tokens, pix, maxCache)

@@ -61,7 +61,7 @@ func (t *levelCosts) cost(level int) int {
 // blockCost returns the cost of coding the levels from position first on, given
 // the mask of the ones that are not zero. It may stop at a partial sum once that
 // exceeds limit.
-func (e *encoder) blockCost(typ, first, ctx int, levels *block, nonZero uint16, limit int) int {
+func (e *mbEncoder) blockCost(typ, first, ctx int, levels *block, nonZero uint16, limit int) int {
 	last := bits.Len16(nonZero) - 1
 	p0 := e.probs[typ][bands[first&15]&7][ctx][0]
 	if last < first {

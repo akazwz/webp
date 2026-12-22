@@ -1,5 +1,11 @@
 package vp8
 
+import (
+	"math/bits"
+
+	"github.com/akazwz/webp/internal/par"
+)
+
 // assemble writes the frame. It fails if the first partition is too large.
 func (e *encoder) assemble() ([]byte, bool) {
 	w := newBoolWriter(len(e.mbs) + 1024)
@@ -9,7 +15,8 @@ func (e *encoder) assemble() ([]byte, bool) {
 	w.putUint(uint32(e.filterLevel), 6)
 	w.putUint(0, 3) // sharpness
 	w.put(false, 128)
-	w.putUint(0, 2) // one coefficient partition
+	partitions := e.coefficientPartitions()
+	w.putUint(uint32(bits.Len(uint(partitions))-1), 2)
 	w.putUint(uint32(e.segments[0].quant), 7)
 	w.putFlagged(0, 4)
 	w.putFlagged(0, 4)
@@ -35,23 +42,61 @@ func (e *encoder) assemble() ([]byte, bool) {
 	if e.numSkip > 0 {
 		w.putUint(uint32(skipProb), 8)
 	}
-	e.writeModes(w, treeProbs, skipProb)
-	first := w.finish()
+
+	probs := slotProbs(&e.probs)
+	parts := make([][]byte, partitions)
+	var first []byte
+	par.Do(par.Workers(len(e.mbs)/minMBsPerWorker), partitions+1, func(i int) {
+		if i < partitions {
+			parts[i] = e.writeCoefficients(i, partitions, probs)
+			return
+		}
+		e.writeModes(w, treeProbs, skipProb)
+		first = w.finish()
+	})
 	if len(first) > e.maxPartition {
 		return nil, false
 	}
 
 	h := len(first)
 	tag := h<<5 | 1<<4 // key frame, profile 0, shown
-	out := make([]byte, 0, 10+h+len(e.tokens.tokens)/8+64)
+	size := 10 + h + 3*(partitions-1)
+	for _, p := range parts {
+		size += len(p)
+	}
+	out := make([]byte, 0, size)
 	out = append(out, byte(tag), byte(tag>>8), byte(tag>>16), 0x9d, 0x01, 0x2a,
 		byte(e.pic.Width), byte(e.pic.Width>>8), byte(e.pic.Height), byte(e.pic.Height>>8))
 	out = append(out, first...)
-	// The coefficient partition continues in the same buffer. Its value is a
-	// fraction below one, so no carry reaches the bytes before it.
-	c := &boolWriter{buf: out, size: 255}
-	c.putTokens(e.tokens.tokens, slotProbs(&e.probs))
-	return c.finish(), true
+	for _, p := range parts[:partitions-1] {
+		out = append(out, byte(len(p)), byte(len(p)>>8), byte(len(p)>>16))
+	}
+	for _, p := range parts {
+		out = append(out, p...)
+	}
+	return out, true
+}
+
+// coefficientPartitions returns the number of partitions for the coefficients,
+// a power of two. Several of them can be written at the same time.
+func (e *encoder) coefficientPartitions() int {
+	if len(e.mbs) < 1000 {
+		return 1
+	}
+	return 4
+}
+
+// writeCoefficients returns partition i of n, which has every n-th row.
+func (e *encoder) writeCoefficients(i, n int, probs *[numTokenIDs]uint8) []byte {
+	tokens := 0
+	for y := i; y < e.mbH; y += n {
+		tokens += len(e.rows[y])
+	}
+	w := newBoolWriter(tokens/8 + 64)
+	for y := i; y < e.mbH; y += n {
+		w.putTokens(e.rows[y], probs)
+	}
+	return w.finish()
 }
 
 // writeSegments returns the probabilities of the segment tree, or nil if the

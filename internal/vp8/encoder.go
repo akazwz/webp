@@ -102,10 +102,8 @@ type encoder struct {
 	dqUVAC      int
 	filterLevel int
 
-	probs   coeffProbs
-	costs   costTables
-	byPos   [4][16]*[3]levelCosts // costs for each position
-	tokens  tokenBuffer
+	probs   coeffProbs // the final ones
+	rows    [][]uint16 // tokens
 	numSkip int
 
 	// Limits on the size of the first partition, and thereby on the choice of
@@ -114,6 +112,24 @@ type encoder struct {
 	maxI4Bits    int
 	numModes     int
 
+	// The lower edge of the macroblocks coded so far, one per column.
+	topY, topU, topV []byte
+	topCtx           []contexts
+	topErr           [][2][2]int8 // chroma DC quantization errors
+	topModes         []uint8
+}
+
+// An mbEncoder codes macroblocks, one row after the other. Several of them can
+// work on neighboring rows at the same time (see wavefront.go).
+type mbEncoder struct {
+	*encoder
+	probs   *coeffProbs // as expected so far
+	costs   *costTables
+	byPos   [4][16]*[3]levelCosts // costs for each position
+	tokens  tokenBuffer
+	numSkip int
+	maxEdge [4]int // by segment, the largest DC step seen in smooth macroblocks
+
 	// State of the current macroblock.
 	x, y             int
 	mb               *macroblock
@@ -121,11 +137,8 @@ type encoder struct {
 	topY, topU, topV []byte // samples above, for the whole row
 	leftY            [17]byte
 	leftU, leftV     [9]byte // the corner, then the samples to the left
-	topCtx           []contexts
 	leftCtx          contexts
-	topErr           [][2][2]int8 // chroma DC quantization errors
 	leftErr          [2][2]int8
-	topModes         []uint8
 	leftModes        [4]uint8
 
 	src    [workLen]byte
@@ -191,52 +204,22 @@ func newEncoder(p *Picture, opts Options) *encoder {
 		topCtx:       make([]contexts, w),
 		topErr:       make([][2][2]int8, w),
 		topModes:     make([]uint8, 4*w),
-		out:          new([workLen]byte),
-		tmp:          new([workLen]byte),
-		score:        new(modeScore),
-		trial:        new(modeScore),
-	}
-	for typ := range e.byPos {
-		for n := range e.byPos[typ] {
-			e.byPos[typ][n] = &e.costs[typ][bands[n]]
-		}
+		rows:         make([][]uint16, h),
 	}
 	return e
 }
 
-// encodeFrame chooses the modes and levels of all macroblocks and records the
-// tokens. Probabilities adapt along the way so that costs stay realistic.
-func (e *encoder) encodeFrame() {
-	e.probs = defaultCoeffProbs
-	e.costs.update(&e.probs)
-	e.tokens.reset()
-	e.numSkip = 0
-	clear(e.topCtx)
-	clear(e.topErr)
-	clear(e.topModes)
-
-	refresh := max(e.mbW*e.mbH/8, 96)
-	countdown := refresh
-	for e.y = 0; e.y < e.mbH; e.y++ {
-		e.startRow()
-		for e.x = 0; e.x < e.mbW; e.x++ {
-			if countdown == 0 {
-				e.tokens.optimizeProbs(&e.probs)
-				e.costs.update(&e.probs)
-				countdown = refresh
-			}
-			countdown--
-			e.load()
-			e.chooseModes()
-			e.record()
-			e.saveBorders()
-		}
+func (e *encoder) newMBEncoder() *mbEncoder {
+	return &mbEncoder{
+		encoder: e,
+		topY:    e.topY, topU: e.topU, topV: e.topV,
+		out: new([workLen]byte), tmp: new([workLen]byte),
+		score: new(modeScore), trial: new(modeScore),
 	}
-	e.tokens.optimizeProbs(&e.probs)
-	e.adjustFilter()
 }
 
-func (e *encoder) startRow() {
+func (e *mbEncoder) startRow(y int) {
+	e.y = y
 	corner := byte(129)
 	if e.y == 0 {
 		corner = 127
@@ -254,7 +237,7 @@ func (e *encoder) startRow() {
 }
 
 // load copies the current macroblock into the work buffer.
-func (e *encoder) load() {
+func (e *mbEncoder) load() {
 	e.mb = &e.mbs[e.y*e.mbW+e.x]
 	e.seg = &e.segments[e.mb.segment]
 	s := 16 * e.mbW
@@ -270,7 +253,7 @@ func (e *encoder) load() {
 	}
 }
 
-func (e *encoder) saveBorders() {
+func (e *mbEncoder) saveBorders() {
 	topY, topU, topV := e.topY[16*e.x:][:16], e.topU[8*e.x:][:8], e.topV[8*e.x:][:8]
 	if e.y == 0 {
 		e.leftY[0], e.leftU[0], e.leftV[0] = 127, 127, 127
@@ -296,7 +279,7 @@ func (e *encoder) saveBorders() {
 
 // neighbors returns the samples around the current macroblock, or nil outside
 // the picture.
-func (e *encoder) neighbors() (topY, topU, topV, leftY, leftU, leftV []byte) {
+func (e *mbEncoder) neighbors() (topY, topU, topV, leftY, leftU, leftV []byte) {
 	if e.y > 0 {
 		topY, topU, topV = e.topY[16*e.x:][:16], e.topU[8*e.x:][:8], e.topV[8*e.x:][:8]
 	}
@@ -307,14 +290,14 @@ func (e *encoder) neighbors() (topY, topU, topV, leftY, leftU, leftV []byte) {
 }
 
 // predictLuma writes the predictions of the first 16x16 modes.
-func (e *encoder) predictLuma(modes int) {
+func (e *mbEncoder) predictLuma(modes int) {
 	topY, _, _, leftY, _, _ := e.neighbors()
 	for mode, o := range pred16[:modes] {
 		predictMode(e.pred[o:], topY, leftY, e.leftY[0], 16, mode)
 	}
 }
 
-func (e *encoder) predictChroma(modes int) {
+func (e *mbEncoder) predictChroma(modes int) {
 	_, topU, topV, _, leftU, leftV := e.neighbors()
 	for mode, o := range predC[:modes] {
 		predictMode(e.pred[o:], topU, leftU, e.leftU[0], 8, mode)
@@ -324,7 +307,7 @@ func (e *encoder) predictChroma(modes int) {
 
 // record emits the tokens of the current macroblock. A macroblock without any
 // level is only flagged, which leaves the same contexts as coding its zeros.
-func (e *encoder) record() {
+func (e *mbEncoder) record() {
 	s, mb := e.score, e.mb
 	top, left := &e.topCtx[e.x], &e.leftCtx
 	mb.skip = s.nz == 0 && e.numModes > 1

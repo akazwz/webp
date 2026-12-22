@@ -16,6 +16,7 @@ import (
 	"io"
 
 	"github.com/akazwz/webp/internal/dsp"
+	"github.com/akazwz/webp/internal/par"
 	"github.com/akazwz/webp/internal/vp8"
 	"github.com/akazwz/webp/internal/vp8l"
 )
@@ -158,12 +159,16 @@ func encodeImage(m image.Image, s settings) (encoded, error) {
 	}
 	var e encoded
 	pic, alpha := newPicture(m)
-	if alpha != nil {
-		e.hasAlpha = true
-		e.alpha = encodeAlpha(alpha, width, height, s.lossless)
-	}
+	e.hasAlpha = alpha != nil
 	var err error
-	if e.data, err = vp8.Encode(pic, vp8.Options{Quality: float64(s.Quality), Effort: s.lossy}); err != nil {
+	par.Do(par.Workers(2), 2, func(i int) {
+		if i == 0 {
+			e.data, err = vp8.Encode(pic, vp8.Options{Quality: float64(s.Quality), Effort: s.lossy})
+		} else if alpha != nil {
+			e.alpha = encodeAlpha(alpha, width, height, s.lossless)
+		}
+	})
+	if err != nil {
 		return e, encodeError(err.Error())
 	}
 	return e, nil
@@ -259,11 +264,16 @@ func Decode(r io.Reader) (image.Image, error) {
 	if d.lossless {
 		return d.decodeLossless()
 	}
-	pic, alpha, err := d.decodeLossy()
+	pic, alpha, err := d.decodeLossy(expand)
 	if err != nil {
 		return nil, err
 	}
-	m := toYCbCr(pic)
+	m := &image.YCbCr{
+		Y: pic.Y, Cb: pic.U, Cr: pic.V,
+		YStride: pic.Stride(), CStride: pic.Stride() / 2,
+		SubsampleRatio: image.YCbCrSubsampleRatio420,
+		Rect:           image.Rect(0, 0, pic.Width, pic.Height),
+	}
 	if alpha == nil {
 		return m, nil
 	}
@@ -327,14 +337,27 @@ func (f *frame) decodeLossless() (*image.NRGBA, error) {
 	return m, nil
 }
 
-func (f *frame) decodeLossy() (pic *vp8.Picture, alpha []byte, err error) {
-	if pic, err = vp8.Decode(f.data); err != nil {
+// decodeLossy passes finish on to vp8.Decode.
+func (f *frame) decodeLossy(finish func(y, u, v []byte)) (pic *vp8.Picture, alpha []byte, err error) {
+	var alphaErr error
+	par.Do(par.Workers(2), 2, func(i int) {
+		if i == 0 {
+			pic, err = vp8.Decode(f.data, finish)
+		} else if f.alpha != nil {
+			alpha, alphaErr = decodeAlpha(f.alpha, f.width, f.height)
+		}
+	})
+	if err != nil {
 		return nil, nil, FormatError(err.Error())
 	}
-	if f.alpha != nil {
-		alpha, err = decodeAlpha(f.alpha, pic.Width, pic.Height)
-	}
-	return pic, alpha, err
+	return pic, alpha, alphaErr
+}
+
+// expand converts samples to the full range that the image package uses.
+func expand(y, u, v []byte) {
+	dsp.ExpandLuma(y)
+	dsp.ExpandChroma(u)
+	dsp.ExpandChroma(v)
 }
 
 // What readFile reads.

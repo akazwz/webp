@@ -38,14 +38,23 @@ var (
 
 type coeffProbs [4][8][3][probsPerContext]uint8
 
+// tokenCounts counts the zeros and ones of each slot.
+type tokenCounts [2 * numTokenIDs]uint32
+
+func (c *tokenCounts) add(o *tokenCounts) {
+	for i, n := range o {
+		c[i] += n
+	}
+}
+
 type tokenBuffer struct {
 	tokens []uint16
-	counts [2 * numTokenIDs]uint32
+	counts tokenCounts
 }
 
 func (b *tokenBuffer) reset() {
 	b.tokens = b.tokens[:0]
-	b.counts = [2 * numTokenIDs]uint32{}
+	b.counts = tokenCounts{}
 }
 
 func (b *tokenBuffer) reserve(n int) {
@@ -178,13 +187,13 @@ func slotProbs(p *coeffProbs) *[numTokenIDs]uint8 {
 
 // optimizeProbs picks for each adaptive slot between the default probability
 // and the measured one, counting the cost of transmitting the latter.
-func (b *tokenBuffer) optimizeProbs(p *coeffProbs) {
+func (b *tokenCounts) optimizeProbs(p *coeffProbs) {
 	i := 0
 	for typ := range p {
 		for band := range p[typ] {
 			for c := range p[typ][band] {
 				for k := range p[typ][band][c] {
-					zeros, ones := int(b.counts[2*i]), int(b.counts[2*i+1])
+					zeros, ones := int(b[2*i]), int(b[2*i+1])
 					i++
 					old := defaultCoeffProbs[typ][band][c][k]
 					update := coeffUpdateProbs[typ][band][c][k]
