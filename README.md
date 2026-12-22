@@ -4,6 +4,7 @@ A WebP encoder and decoder in pure Go: no cgo, no assembly, no dependencies.
 
 - Lossy and lossless encoding, with or without transparency
 - Animations: `EncodeAll` stores only what changes between images
+- ICC profiles, EXIF and XMP metadata
 - Decoding of all images; importing the package registers it with `image.Decode`
 - SIMD on arm64 and amd64 (AVX2) when built with Go 1.28 or later. Go 1.27 and other architectures run scalar code with the same results. On an Apple M-series processor, that makes lossy encoding two to four times slower and lossy decoding two times; lossless images take about as long.
 
@@ -20,6 +21,9 @@ err = webp.Encode(w, img, &webp.Options{Lossless: true})
 
 img, err := webp.Decode(r)
 
+meta, err := webp.DecodeMetadata(r)                       // ICC profile, EXIF, XMP
+err = webp.Encode(w, img, &webp.Options{Metadata: meta})
+
 anim, err := webp.DecodeAll(r)
 err = webp.EncodeAll(w, &webp.Animation{Images: images, Delay: delays}, nil)
 ```
@@ -32,7 +36,7 @@ err = webp.EncodeAll(w, &webp.Animation{Images: images, Delay: delays}, nil)
 
 - `DecodeAll` returns complete images, which takes four bytes per pixel and image.
 - Animations have no key frames, so players have to decode from the start to jump to an image.
-- `Encode` does not write metadata such as EXIF and ICC profiles, and `Decode` skips it.
+- Colors are not converted. If an image is not in sRGB, pass its ICC profile on in `Options.Metadata`.
 - Images can be up to 16383 pixels wide and high.
 
 ## Development

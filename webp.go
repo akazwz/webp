@@ -50,6 +50,9 @@ type Options struct {
 	Quality int
 
 	Compression CompressionLevel
+
+	// Metadata is stored along with the image, if not nil.
+	Metadata *Metadata
 }
 
 // A FormatError reports that the input is not a valid WebP image.
@@ -85,12 +88,16 @@ func Encode(w io.Writer, m image.Image, o *Options) error {
 		return err
 	}
 	var c container
-	if e.alpha != nil {
-		c.addHeader(flagAlpha, width, height)
+	flags := s.Metadata.flags()
+	if e.hasAlpha && (!e.lossless || flags != 0) {
+		flags |= flagAlpha
 	}
+	if flags != 0 {
+		c.addHeader(flags, width, height)
+	}
+	c.addProfile(s.Metadata)
 	e.addTo(&c)
-	_, err = w.Write(c.bytes())
-	return err
+	return c.finish(w, s.Metadata)
 }
 
 // settings are validated options.
@@ -176,7 +183,10 @@ func (e *encoded) addTo(c *container) {
 // Flags in a VP8X chunk.
 const (
 	flagAnimation = 0x02
+	flagXMP       = 0x04
+	flagEXIF      = 0x08
 	flagAlpha     = 0x10
+	flagICC       = 0x20
 )
 
 // A container collects the chunks of a RIFF file.
@@ -205,6 +215,19 @@ func (c *container) addHeader(flags byte, width, height int) {
 	putUint24(x[7:], height-1)
 	c.add("VP8X", x[:])
 }
+
+// finish adds the metadata that comes last and writes the file.
+func (c *container) finish(w io.Writer, m *Metadata) error {
+	if int64(len(c.buf))+m.size() > maxFileSize {
+		return encodeError("file size limit exceeded")
+	}
+	c.addMetadata(m)
+	_, err := w.Write(c.bytes())
+	return err
+}
+
+// maxFileSize is the limit for RIFF files that libwebp accepts.
+const maxFileSize = 1<<32 - 10
 
 func (c *container) bytes() []byte {
 	binary.LittleEndian.PutUint32(c.buf[4:], uint32(len(c.buf)-8))
@@ -313,14 +336,10 @@ const (
 )
 
 func readFile(r io.Reader, mode readMode) (*file, error) {
-	var h [containerHeader]byte
-	if _, err := io.ReadFull(r, h[:]); err != nil {
-		return nil, unexpected(err)
+	chunks, err := newChunkReader(r)
+	if err != nil {
+		return nil, err
 	}
-	if string(h[:4]) != "RIFF" || string(h[8:]) != "WEBP" {
-		return nil, FormatError("not a WebP file")
-	}
-	chunks := &chunkReader{r: r, remaining: int64(binary.LittleEndian.Uint32(h[4:])) - 4}
 	f, err := readChunks(chunks, mode)
 	if err != nil || mode == readConfig || f.animated && mode == readFirst {
 		return f, err
@@ -347,7 +366,7 @@ func readChunks(chunks *chunkReader, mode readMode) (*file, error) {
 		return f, nil
 	}
 	if id != "VP8X" {
-		return nil, FormatError("unknown kind of image")
+		return nil, errKind
 	}
 
 	x, err := chunks.read(size)
@@ -496,6 +515,20 @@ func (f *frame) read(chunks *chunkReader, id string, size int64, mode readMode) 
 type chunkReader struct {
 	r         io.Reader
 	remaining int64
+}
+
+const errKind = FormatError("unknown kind of image")
+
+// newChunkReader reads the header of a file.
+func newChunkReader(r io.Reader) (*chunkReader, error) {
+	var h [containerHeader]byte
+	if _, err := io.ReadFull(r, h[:]); err != nil {
+		return nil, unexpected(err)
+	}
+	if string(h[:4]) != "RIFF" || string(h[8:]) != "WEBP" {
+		return nil, FormatError("not a WebP file")
+	}
+	return &chunkReader{r: r, remaining: int64(binary.LittleEndian.Uint32(h[4:])) - 4}, nil
 }
 
 // next reads a chunk header. The content must be read or skipped after that.

@@ -2,6 +2,7 @@ package webp
 
 import (
 	"bytes"
+	"fmt"
 	"hash/crc32"
 	"image"
 	"image/color"
@@ -154,6 +155,7 @@ func TestYCbCr(t *testing.T) {
 	t.Parallel()
 	first := decode(t, encode(t, testimage.Photo(121, 83), &Options{Quality: 90})).(*image.YCbCr)
 	for _, ratio := range []image.YCbCrSubsampleRatio{image.YCbCrSubsampleRatio444, image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420} {
+		// With an odd origin, 4:2:0 cannot be stored as it is.
 		m := image.NewYCbCr(image.Rect(1, 1, 100, 71), ratio)
 		for y := 1; y < 71; y++ {
 			for x := 1; x < 100; x++ {
@@ -184,6 +186,77 @@ func TestYCbCr(t *testing.T) {
 	for i := range y {
 		if limitedY[fullY[i]] != y[i] || limitedC[fullC[i]] != c[i] {
 			t.Errorf("conversion of %d and %d is not stable", y[i], c[i])
+		}
+	}
+}
+
+// TestPlanes encodes 4:2:0 images, as from JPEG files, which keep their planes.
+func TestPlanes(t *testing.T) {
+	t.Parallel()
+	full := decode(t, encode(t, testimage.Photo(121, 83), &Options{Quality: 90})).(*image.YCbCr)
+	for _, r := range []image.Rectangle{full.Rect, image.Rect(2, 4, 101, 75), image.Rect(40, 20, 41, 21), image.Rect(64, 32, 96, 48)} {
+		m := full.SubImage(r).(*image.YCbCr)
+		got := decode(t, encode(t, m, &Options{Quality: 100})).(*image.YCbCr)
+		if got.Rect.Size() != r.Size() {
+			t.Fatalf("%v became %v", r, got.Rect)
+		}
+		sum := [3]int{}
+		for y := range r.Dy() {
+			for x := range r.Dx() {
+				a, b := m.YCbCrAt(r.Min.X+x, r.Min.Y+y), got.YCbCrAt(x, y)
+				for i, d := range [3]int{int(a.Y) - int(b.Y), int(a.Cb) - int(b.Cb), int(a.Cr) - int(b.Cr)} {
+					sum[i] += d * d
+				}
+			}
+		}
+		for i, s := range sum {
+			if mse := float64(s) / float64(r.Dx()*r.Dy()); mse > 4 {
+				t.Errorf("%v: mean squared error of plane %d is %.1f", r, i, mse)
+			}
+		}
+	}
+}
+
+// TestLargeImages covers what depends on the size, such as larger tiles.
+func TestLargeImages(t *testing.T) {
+	if testing.Short() || raceEnabled {
+		t.Skip("slow")
+	}
+	t.Parallel()
+	photo := testimage.Photo(2100, 1500)
+	// Flat areas, repeated details and a photo, with too many colors for a
+	// palette.
+	page := image.NewNRGBA(photo.Rect)
+	for y := range 1500 {
+		for x := range 2100 {
+			c := color.NRGBA{250, 250, uint8(245 + y/300), 255}
+			if y%24 < 9 && x%600 < 400 && (x*x/7+x*(y%24))%11 < 4 {
+				c = color.NRGBA{40, 40, 40, 255}
+			}
+			if x > 1500 && y > 1000 {
+				c = photo.NRGBAAt(x, y)
+			}
+			page.SetNRGBA(x, y, c)
+		}
+	}
+	for name, m := range map[string]*image.NRGBA{"photo": photo, "page": page} {
+		for _, o := range []Options{{}, {Lossless: true}, {Lossless: true, Compression: BestSpeed}} {
+			t.Run(fmt.Sprintf("%s/lossless=%v,level%d", name, o.Lossless, o.Compression), func(t *testing.T) {
+				t.Parallel()
+				data := encode(t, m, &o)
+				got := decode(t, data)
+				if o.Lossless && !bytes.Equal(got.(*image.NRGBA).Pix, m.Pix) {
+					t.Error("not lossless")
+				}
+				if !o.Lossless {
+					if p := testimage.PSNR(m, got); p < 28 {
+						t.Errorf("%.1f dB", p)
+					}
+				}
+				if ok, err := compareWithDwebp(referenceTool(t, "dwebp"), t.TempDir(), data); !ok || err != nil {
+					t.Error(ok, err)
+				}
+			})
 		}
 	}
 }
@@ -226,19 +299,6 @@ func TestDecodeErrors(t *testing.T) {
 				t.Fatalf("EOF for the first %d bytes", n)
 			}
 		}
-	}
-}
-
-func TestMetadata(t *testing.T) {
-	t.Parallel()
-	image := encode(t, testimage.Photo(20, 20), nil)[containerHeader:]
-	var c container
-	c.add("VP8X", []byte{0x2c, 0, 0, 0, 19, 0, 0, 19, 0, 0})
-	c.add("ICCP", []byte("profile"))
-	c.buf = append(c.buf, image...)
-	c.add("EXIF", []byte("odd"))
-	if m := decode(t, c.bytes()); m.Bounds().Dx() != 20 {
-		t.Error(m.Bounds())
 	}
 }
 

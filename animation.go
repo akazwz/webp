@@ -213,7 +213,7 @@ func EncodeAll(w io.Writer, a *Animation, o *Options) error {
 	}
 	wg.Wait()
 
-	flags := byte(flagAnimation)
+	flags := flagAnimation | s.Metadata.flags()
 	for _, f := range frames {
 		if f.err != nil {
 			return f.err
@@ -224,17 +224,14 @@ func EncodeAll(w io.Writer, a *Animation, o *Options) error {
 	}
 	var c container
 	c.addHeader(flags, size.X, size.Y)
+	c.addProfile(s.Metadata)
 	var anim [6]byte // a transparent background and the loop count
 	binary.LittleEndian.PutUint16(anim[4:], uint16(a.LoopCount))
 	c.add("ANIM", anim[:])
 	for _, f := range frames {
 		c.addFrame(f)
 	}
-	if len(c.buf) > 1<<32-10 {
-		return encodeError("animation exceeds the file size limit")
-	}
-	_, err = w.Write(c.bytes())
-	return err
+	return c.finish(w, s.Metadata)
 }
 
 // An animationFrame is a frame to be written.
