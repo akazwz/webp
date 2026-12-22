@@ -173,12 +173,15 @@ func decodeAlpha(data []byte, width, height int) ([]byte, error) {
 		}
 		copy(alpha, data)
 	case 1:
-		pix, err := vp8l.DecodeRaw(data, width, height)
+		rest := alpha
+		err := vp8l.DecodeRaw(data, width, height, func(rows []uint32) {
+			for i, p := range rows {
+				rest[i] = byte(p >> 8)
+			}
+			rest = rest[len(rows):]
+		})
 		if err != nil {
 			return nil, FormatError(err.Error())
-		}
-		for i, p := range pix {
-			alpha[i] = byte(p >> 8)
 		}
 	default:
 		return nil, FormatError("unknown alpha compression")

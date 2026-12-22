@@ -27,6 +27,10 @@ func subtractScaledSIMD(out, v, a, b []int16, ma, mb int8) { panic("dsp: no SIMD
 func addPredictionSIMD(pix, top, topLeft, topRight []uint32, mode int) int {
 	panic("dsp: no SIMD")
 }
+func addFromLeftSIMD(pix []uint32, left uint32, top, topLeft []uint32, mode int) int {
+	panic("dsp: no SIMD")
+}
+func addGreenSIMD(pix []uint32) int { panic("dsp: no SIMD") }
 func addScaledSIMD(pix []uint32, greenToRed, greenToBlue, redToBlue int8) int {
 	panic("dsp: no SIMD")
 }

@@ -307,12 +307,23 @@ type frame struct {
 }
 
 func (f *frame) decodeLossless() (*image.NRGBA, error) {
-	pix, c, err := vp8l.Decode(f.data)
+	c, err := vp8l.DecodeConfig(f.data)
 	if err != nil {
 		return nil, FormatError(err.Error())
 	}
-	m := image.NewNRGBA(image.Rect(0, 0, c.Width, c.Height))
-	dsp.StoreRGBA(m.Pix, pix)
+	var m *image.NRGBA
+	var rest []byte
+	err = vp8l.Decode(f.data, func(rows []uint32) {
+		if m == nil { // not earlier, as the data may be bad
+			m = image.NewNRGBA(image.Rect(0, 0, c.Width, c.Height))
+			rest = m.Pix
+		}
+		dsp.StoreRGBA(rest, rows)
+		rest = rest[4*len(rows):]
+	})
+	if err != nil {
+		return nil, FormatError(err.Error())
+	}
 	return m, nil
 }
 

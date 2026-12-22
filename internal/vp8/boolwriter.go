@@ -45,10 +45,10 @@ func (w *boolWriter) putTokens(tokens []uint16, probs *[numTokenIDs]uint8) {
 		one := -uint32(t & 1)
 		low += uint64(split & one)
 		size = split + (size-2*split)&one
-		shift := uint(bits.LeadingZeros8(uint8(size)))
-		size <<= shift
+		var shift int
+		size, shift = normalize(size)
 		low <<= shift
-		count += shift
+		count += uint(shift)
 		if count >= 48 {
 			w.low, w.count = low, count
 			w.flush()

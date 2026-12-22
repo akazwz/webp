@@ -220,7 +220,7 @@ var fullLuma, fullChroma = func() (y, c [256]uint8) {
 type expandConsts struct {
 	black         uint8
 	scale, offset uint16
-	round         uint32
+	round         uint16
 }
 
 var (

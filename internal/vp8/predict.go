@@ -51,8 +51,17 @@ func fillRow(row []byte, v byte, size int) {
 
 // fill sets a square block to v.
 func fill(dst []byte, v byte, size int) {
-	for y := range size {
-		fillRow(dst[y*stride:], v, size)
+	w := uint64(v) * 0x0101010101010101
+	if size == 16 {
+		for y := range 16 {
+			row := dst[y*stride:][:16]
+			binary.LittleEndian.PutUint64(row, w)
+			binary.LittleEndian.PutUint64(row[8:], w)
+		}
+		return
+	}
+	for y := range 8 {
+		binary.LittleEndian.PutUint64(dst[y*stride:], w)
 	}
 }
 

@@ -56,6 +56,7 @@ type decoder struct {
 	useSkip                bool
 	probs                  coeffProbs
 
+	byPos     [4][17]*[3][probsPerContext]uint8 // probabilities for each position
 	topModes  []uint8
 	leftModes [4]uint8
 	topCtx    []contexts
@@ -230,6 +231,11 @@ func (d *decoder) header(rest []byte) error {
 			}
 		}
 	}
+	for typ := range d.byPos {
+		for n := range d.byPos[typ] {
+			d.byPos[typ][n] = &d.probs[typ][bands[n]]
+		}
+	}
 	d.useSkip = r.flag()
 	if d.useSkip {
 		d.skipProb = uint8(r.uint(8))
@@ -321,8 +327,7 @@ func readMode4(r *boolReader, p *[9]uint8) uint8 {
 			size -= split
 			node = next[1]
 		}
-		last = bits.LeadingZeros8(uint8(size))
-		size <<= uint(last)
+		size, last = normalize(size)
 		value <<= uint(last)
 		avail -= last
 	}
@@ -398,8 +403,8 @@ func (d *decoder) readCoefficients(r *boolReader, x int) {
 // Most of the decoding time is spent here, so the common symbols are decoded
 // in place, on local copies of the reader's state. Each takes up to seven bits.
 func (d *decoder) readBlock(r *boolReader, typ int, ctx uint8, q *[2]int32, n int, out *block) int {
-	probs := &d.probs[typ]
-	p := &probs[bands[n]&7][ctx]
+	probs := &d.byPos[typ]
+	p := &probs[n][ctx]
 	value, avail, size := r.value, r.n, r.size
 	if avail < 0 {
 		r.fill()
@@ -408,8 +413,8 @@ func (d *decoder) readBlock(r *boolReader, typ int, ctx uint8, q *[2]int32, n in
 	split := 1 + (size-1)*uint32(p[0])>>8
 	top := uint64(split) << 56
 	if value < top {
-		shift := bits.LeadingZeros8(uint8(split))
-		r.size = split << uint(shift)
+		size, shift := normalize(split)
+		r.size = size
 		r.value = value << uint(shift)
 		r.n = avail - shift
 		r.last = shift
@@ -417,8 +422,8 @@ func (d *decoder) readBlock(r *boolReader, typ int, ctx uint8, q *[2]int32, n in
 	}
 	value -= top
 	size -= split
-	shift := bits.LeadingZeros8(uint8(size))
-	size <<= uint(shift)
+	var shift int
+	size, shift = normalize(size)
 	value <<= uint(shift)
 	avail -= shift
 	for {
@@ -431,8 +436,8 @@ func (d *decoder) readBlock(r *boolReader, typ int, ctx uint8, q *[2]int32, n in
 		split := 1 + (size-1)*uint32(p[1])>>8
 		top := uint64(split) << 56
 		if value < top {
-			shift := bits.LeadingZeros8(uint8(split))
-			size = split << uint(shift)
+			var shift int
+			size, shift = normalize(split)
 			value <<= uint(shift)
 			avail -= shift
 			n++
@@ -440,32 +445,30 @@ func (d *decoder) readBlock(r *boolReader, typ int, ctx uint8, q *[2]int32, n in
 				r.value, r.n, r.size, r.last = value, avail, size, shift
 				return 16
 			}
-			p = &probs[bands[n]&7][0]
+			p = &probs[n][0]
 			continue
 		}
 		value -= top
 		size -= split
-		shift := bits.LeadingZeros8(uint8(size))
-		size <<= uint(shift)
+		var shift int
+		size, shift = normalize(size)
 		value <<= uint(shift)
 		avail -= shift
 
 		// Is it larger than one?
 		v := int32(1)
-		next := &probs[bands[n+1]&7]
+		next := probs[n+1]
 		split = 1 + (size-1)*uint32(p[2])>>8
 		top = uint64(split) << 56
 		if value < top {
-			shift = bits.LeadingZeros8(uint8(split))
-			size = split << uint(shift)
+			size, shift = normalize(split)
 			value <<= uint(shift)
 			avail -= shift
 			p = &next[1]
 		} else {
 			value -= top
 			size -= split
-			shift = bits.LeadingZeros8(uint8(size))
-			r.size = size << uint(shift)
+			r.size, shift = normalize(size)
 			r.value = value << uint(shift)
 			r.n = avail - shift
 			v = readLarge(r, p)
@@ -482,8 +485,7 @@ func (d *decoder) readBlock(r *boolReader, typ int, ctx uint8, q *[2]int32, n in
 		negative := less - 1 // all ones, or zero
 		value -= uint64(split) << 56 & negative
 		size = split + (size-2*split)&uint32(negative)
-		shift = bits.LeadingZeros8(uint8(size))
-		size <<= uint(shift)
+		size, shift = normalize(size)
 		value <<= uint(shift)
 		avail -= shift
 		v = (v ^ int32(negative)) - int32(negative)
@@ -498,8 +500,8 @@ func (d *decoder) readBlock(r *boolReader, typ int, ctx uint8, q *[2]int32, n in
 		split = 1 + (size-1)*uint32(p[0])>>8
 		top = uint64(split) << 56
 		if value < top {
-			shift = bits.LeadingZeros8(uint8(split))
-			r.size = split << uint(shift)
+			size, shift = normalize(split)
+			r.size = size
 			r.value = value << uint(shift)
 			r.n = avail - shift
 			r.last = shift
@@ -507,8 +509,7 @@ func (d *decoder) readBlock(r *boolReader, typ int, ctx uint8, q *[2]int32, n in
 		}
 		value -= top
 		size -= split
-		shift = bits.LeadingZeros8(uint8(size))
-		size <<= uint(shift)
+		size, shift = normalize(size)
 		value <<= uint(shift)
 		avail -= shift
 	}
@@ -615,11 +616,11 @@ func (d *decoder) reconstruct(x, y int, top *topRow) {
 
 	top.left = [3]byte{top.y[16*x+15], top.u[8*x+7], top.v[8*x+7]}
 	for i := range 16 {
-		copy(d.pic.Y[oY+i*stY:][:16], out[i*stride:])
+		*(*[16]byte)(d.pic.Y[oY+i*stY:]) = [16]byte(out[i*stride:])
 	}
 	for i := range 8 {
-		copy(d.pic.U[oC+i*stC:][:8], out[i*stride+offU:])
-		copy(d.pic.V[oC+i*stC:][:8], out[i*stride+offV:])
+		*(*[8]byte)(d.pic.U[oC+i*stC:]) = [8]byte(out[i*stride+offU:])
+		*(*[8]byte)(d.pic.V[oC+i*stC:]) = [8]byte(out[i*stride+offV:])
 	}
 	copy(top.y[16*x:][:16], out[15*stride:])
 	copy(top.u[8*x:][:8], out[7*stride+offU:])

@@ -153,16 +153,21 @@ func compare(dir, name string, src image.Image) error {
 			return err
 		}
 
-		// Both decoders get the same file.
+		// Both decoders get the same file and produce the same kind of image.
+		var decoded image.Image
 		decodeOurs, err := best(func() (time.Duration, error) {
 			start := time.Now()
-			_, err := webp.Decode(bytes.NewReader(data))
+			decoded, err = webp.Decode(bytes.NewReader(data))
 			return time.Since(start), err
 		})
 		if err != nil {
 			return err
 		}
-		decodeTheirs, err := best(func() (time.Duration, error) { return reported("dwebp", "-v", theirs) })
+		args = []string{"-v", theirs}
+		if _, ok := decoded.(*image.YCbCr); ok {
+			args = append(args, "-yuv")
+		}
+		decodeTheirs, err := best(func() (time.Duration, error) { return reported("dwebp", args...) })
 		if err != nil {
 			return err
 		}

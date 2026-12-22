@@ -5,6 +5,22 @@ import (
 	"math/bits"
 )
 
+// normTable has, for each width of the interval, the shift that makes it at least
+// 128 in the upper byte, and the resulting width in the lower one.
+var normTable = func() (t [256]uint16) {
+	for size := 1; size < 256; size++ {
+		shift := bits.LeadingZeros8(uint8(size))
+		t[size] = uint16(shift<<8 | size<<shift)
+	}
+	return
+}()
+
+// normalize returns the width of the interval after a shift, and the shift.
+func normalize(size uint32) (uint32, int) {
+	e := normTable[uint8(size)]
+	return uint32(e & 255), int(e >> 8 & 7)
+}
+
 // A boolReader decodes what a boolWriter wrote. Beyond the data it reads
 // zeros.
 type boolReader struct {
@@ -52,8 +68,8 @@ func (r *boolReader) get(prob uint8) bool {
 	} else {
 		r.size = split
 	}
-	shift := bits.LeadingZeros8(uint8(r.size))
-	r.size <<= uint(shift)
+	var shift int
+	r.size, shift = normalize(r.size)
 	r.value <<= uint(shift)
 	r.n -= shift
 	r.last = shift

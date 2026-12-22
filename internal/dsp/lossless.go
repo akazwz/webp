@@ -25,13 +25,29 @@ func SubtractScaled(out, v, a, b []int16, ma, mb int8) {
 	}
 }
 
-// AddPrediction undoes PixelResiduals for the predictor modes that depend only
-// on the row above. For the others, it returns zero.
-func AddPrediction(pix, top, topLeft, topRight []uint32, mode int) int {
-	if useSIMD && 1<<mode&(1<<2|1<<3|1<<4|1<<8|1<<9) != 0 {
+// AddPrediction undoes PixelResiduals, given the pixel to the left of the first
+// one. For modes that it would not speed up, it returns zero.
+func AddPrediction(pix []uint32, left uint32, top, topLeft, topRight []uint32, mode int) int {
+	switch {
+	case !useSIMD:
+	case 1<<mode&(1<<2|1<<3|1<<4|1<<8|1<<9) != 0:
 		return addPredictionSIMD(pix, top, topLeft, topRight, mode)
+	case 1<<mode&(1<<1|1<<11|1<<12|1<<13) != 0:
+		return addFromLeftSIMD(pix, left, top, topLeft, mode)
 	}
 	return 0
+}
+
+// AddGreen adds green to red and blue.
+func AddGreen(pix []uint32) {
+	if useSIMD {
+		pix = pix[addGreenSIMD(pix):]
+	}
+	const odd = 0x00ff00ff
+	for i, p := range pix {
+		g := p >> 8 & 255
+		pix[i] = p&^odd | (p&odd+(g<<16|g))&odd
+	}
 }
 
 // AddScaled adds to red and blue what a VP8L color transform predicts. It

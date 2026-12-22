@@ -3,6 +3,7 @@ package vp8l
 import (
 	"encoding/binary"
 	"errors"
+	"sync"
 
 	"github.com/akazwz/webp/internal/dsp"
 )
@@ -30,32 +31,33 @@ func DecodeConfig(data []byte) (Config, error) {
 	return Config{int(v&0x3fff) + 1, int(v>>14&0x3fff) + 1, v>>28&1 != 0}, nil
 }
 
-// Decode returns the pixels of an image.
-func Decode(data []byte) ([]uint32, Config, error) {
+// Decode decodes an image and passes the pixels to emit, some rows at a time and
+// from top to bottom.
+func Decode(data []byte, emit func(rows []uint32)) error {
 	c, err := DecodeConfig(data)
 	if err != nil {
-		return nil, c, err
+		return err
 	}
 	// The header also tells whether there is transparency, but that must not
 	// influence decoding.
-	pix, err := DecodeRaw(data[headerSize:], c.Width, c.Height)
-	return pix, c, err
+	return DecodeRaw(data[headerSize:], c.Width, c.Height, emit)
+}
+
+type transform struct {
+	kind, bits, width int
+	data              []uint32
 }
 
 // DecodeRaw decodes a bitstream without header.
-func DecodeRaw(data []byte, width, height int) ([]uint32, error) {
+func DecodeRaw(data []byte, width, height int, emit func(rows []uint32)) error {
 	d := &decoder{r: bitReader{data: data}}
-	type transform struct {
-		kind, bits, width int
-		data              []uint32
-	}
 	var transforms []transform
 	seen := 0
 	w := width
 	for d.r.read(1) != 0 {
 		t := transform{kind: d.r.read(2), width: w}
 		if seen>>t.kind&1 != 0 {
-			return nil, errFormat
+			return errFormat
 		}
 		seen |= 1 << t.kind
 		var err error
@@ -73,35 +75,62 @@ func DecodeRaw(data []byte, width, height int) ([]uint32, error) {
 			w = tiles(w, t.bits)
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
 		transforms = append(transforms, t)
 	}
 	pix, err := d.image(w, height, true)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	for i := len(transforms) - 1; i >= 0; i-- {
-		t := transforms[i]
-		switch t.kind {
-		case transformPredictor:
-			undoPredictor(pix, t.width, t.bits, t.data)
-		case transformCrossColor:
-			undoCrossColor(pix, t.width, t.bits, t.data)
-		case transformSubtractGreen:
-			for i, p := range pix {
-				g := p >> 8 & 255
-				pix[i] = p&^oddBytes | (p&oddBytes+(g<<16|g))&oddBytes
+	defer buffers.Put(&pix)
+
+	// Undo all transforms for a few rows before going on to the next ones, so
+	// that they stay in the processor's cache.
+	const band = 16
+	var above, wide []uint32
+	for y := 0; y < height; y += band {
+		rows := pix[y*w : min(y+band, height)*w]
+		for i := len(transforms) - 1; i >= 0; i-- {
+			t := &transforms[i]
+			switch t.kind {
+			case transformPredictor:
+				if above == nil {
+					above = make([]uint32, t.width+1)
+				}
+				t.undoPredictor(rows, y, above)
+				copy(above, rows[len(rows)-t.width:])
+			case transformCrossColor:
+				t.undoCrossColor(rows, y)
+			case transformSubtractGreen:
+				dsp.AddGreen(rows)
+			case transformPalette:
+				if t.bits > 0 && wide == nil {
+					wide = make([]uint32, band*t.width)
+				}
+				rows = t.undoPalette(rows, wide)
 			}
-		case transformPalette:
-			pix = undoPalette(pix, t.width, height, t.bits, t.data)
 		}
+		emit(rows)
 	}
-	return pix, nil
+	return nil
+}
+
+// buffers has the memory of former images. Using it again saves clearing it,
+// as pixels are written before anything reads them.
+var buffers sync.Pool
+
+func newBuffer(n int) []uint32 {
+	if b, ok := buffers.Get().(*[]uint32); ok && cap(*b) >= n {
+		return (*b)[:n]
+	}
+	return make([]uint32, n)
 }
 
 type decoder struct {
-	r bitReader
+	r       bitReader
+	sub     []uint32 // the second level of all code tables
+	symbols [numLiterals + numLengthCodes + 1<<maxCacheBits]uint16
 }
 
 // A group holds the five prefix codes used for a region of the image.
@@ -110,6 +139,45 @@ type group struct {
 	// If red, blue and alpha have just one value, literal holds them.
 	fixed   bool
 	literal uint32
+	// If the codes of a pixel take few bits in total, packed has whole pixels.
+	usePacked bool
+	packed    [1 << packedBits]packedCode
+}
+
+// A packedCode is a pixel, or a green symbol that is not a literal.
+type packedCode struct {
+	value   uint32
+	length  uint8
+	literal bool
+}
+
+const packedBits = 6
+
+// prepare sets the fields that speed up decoding.
+func (g *group) prepare(sub []uint32) {
+	others := g.red.longest + g.blue.longest + g.alpha.longest
+	if others == 0 {
+		g.fixed = true
+		g.literal = g.alpha.root[0]>>8<<24 | g.red.root[0]>>8<<16 | g.blue.root[0]>>8
+	}
+	if g.green.longest+others > packedBits {
+		return
+	}
+	g.usePacked = true
+	for i := range g.packed {
+		bits := uint64(i)
+		s, n := g.green.next(bits, sub)
+		if s >= numLiterals {
+			g.packed[i] = packedCode{s, uint8(n), false}
+			continue
+		}
+		red, k := g.red.next(bits>>n, sub)
+		n += k
+		blue, k := g.blue.next(bits>>n, sub)
+		n += k
+		alpha, k := g.alpha.next(bits>>n, sub)
+		g.packed[i] = packedCode{alpha<<24 | red<<16 | s<<8 | blue, uint8(n + k), true}
+	}
 }
 
 // image decodes an entropy coded image. Only the main image may be divided
@@ -142,6 +210,7 @@ func (d *decoder) image(width, height int, isMain bool) ([]uint32, error) {
 		}
 	}
 
+	d.sub = d.sub[:0]
 	groups := make([]*group, numGroups)
 	lengths := make([]uint8, numLiterals+numLengthCodes+1<<maxCacheBits)
 	for i := range groups {
@@ -161,17 +230,19 @@ func (d *decoder) image(width, height int, isMain bool) ([]uint32, error) {
 		if used != nil && !used[i] {
 			continue
 		}
-		if len(g.red) == 1 && len(g.blue) == 1 && len(g.alpha) == 1 {
-			g.fixed = true
-			g.literal = g.alpha[0]>>8<<24 | g.red[0]>>8<<16 | g.blue[0]>>8
-		}
+		g.prepare(d.sub)
 		groups[i] = g
 	}
 	if d.r.overrun() {
 		return nil, errTruncated
 	}
 
-	pix := make([]uint32, width*height)
+	var pix []uint32
+	if isMain {
+		pix = newBuffer(width * height)
+	} else {
+		pix = make([]uint32, width*height)
+	}
 	if err := d.pixels(pix, width, cacheBits, regionBits, regions, groups); err != nil {
 		return nil, err
 	}
@@ -179,98 +250,154 @@ func (d *decoder) image(width, height int, isMain bool) ([]uint32, error) {
 }
 
 func (d *decoder) pixels(pix []uint32, width, cacheBits, regionBits int, regions []uint32, groups []*group) error {
-	r := d.r
 	var cache []uint32
 	if cacheBits > 0 {
 		cache = make([]uint32, 1<<cacheBits)
 	}
-	cached := 0       // pixels before this one are in the cache
-	last := uint32(0) // the latest of them; the cache starts out with zeros
 	g := groups[0]
-	regionMask := -1 // never matches a column
+	regionSize := width
 	if regions != nil {
-		regionMask = 1<<regionBits - 1
+		regionSize = 1 << regionBits
 	}
 	regionsPerRow := tiles(width, regionBits)
+
+	// The state of the reader lives in local variables, which is much faster.
+	data, pos, bits, n := d.r.data, d.r.pos, d.r.bits, d.r.n
+	sub := d.sub
 	x, y := 0, 0
 	for i := 0; i < len(pix); {
-		if x&regionMask == 0 && regions != nil {
+		// Continue up to where the region or the row ends.
+		if regions != nil {
 			g = groups[regions[y>>regionBits*regionsPerRow+x>>regionBits]]
 		}
-		r.fill()
-		s := g.green.next(&r)
-		if s < numLiterals {
-			if g.fixed {
-				pix[i] = g.literal | s<<8
+		start := i
+		end := i + min(regionSize-x&(regionSize-1), width-x)
+		if regions == nil {
+			end = i + width - x
+		}
+		for i < end {
+			if pos+8 <= len(data) {
+				bits |= binary.LittleEndian.Uint64(data[pos:]) << (n & 63)
+				pos += int(63-n) >> 3
+				n |= 56
 			} else {
-				red := g.red.next(&r)
-				blue := g.blue.next(&r) // at most 45 bits so far
-				if r.n < maxCodeLength {
-					r.fill()
-				}
-				pix[i] = g.alpha.next(&r)<<24 | red<<16 | s<<8 | blue
+				d.r.pos, d.r.bits, d.r.n = pos, bits, n
+				d.r.fill()
+				pos, bits, n = d.r.pos, d.r.bits, d.r.n
 			}
-			i++
-			x++
-			if x == width {
-				x = 0
-				y++
-				if r.overrun() {
-					return errTruncated
-				}
-			}
-			continue
-		}
-		if s >= numLiterals+numLengthCodes {
-			for ; cached < i; cached++ {
-				if p := pix[cached]; p != last {
-					last = p
-					cache[cacheIndex(p, cacheBits)&uint32(len(cache)-1)] = p
-				}
-			}
-			pix[i] = cache[s-numLiterals-numLengthCodes]
-			i++
-			x++
-			if x == width {
-				x = 0
-				y++
-				if r.overrun() {
-					return errTruncated
-				}
-			}
-			continue
-		}
 
-		n := readPrefixed(&r, s-numLiterals)
-		r.fill()
-		dist := distanceFromCode(readPrefixed(&r, g.dist.next(&r)), width)
-		if dist > i || n > len(pix)-i || r.overrun() {
-			return errFormat
-		}
-		if dist >= n {
-			copy(pix[i:i+n], pix[i-dist:])
-		} else {
-			// The copy repeats itself, so what is done can serve as the source.
-			dst := pix[i-dist : i+n]
-			for k := dist; k < len(dst); k *= 2 {
-				copy(dst[k:], dst[:k])
+			var s uint32
+			var k uint
+			if g.usePacked {
+				c := &g.packed[bits&(1<<packedBits-1)]
+				bits >>= c.length & 63
+				n -= uint(c.length)
+				if c.literal {
+					pix[i] = c.value
+					if cache != nil {
+						cache[cacheIndex(c.value, cacheBits)&uint32(len(cache)-1)] = c.value
+					}
+					i++
+					continue
+				}
+				s = c.value
+			} else {
+				s, k = g.green.next(bits, sub)
+				bits >>= k & 63
+				n -= k
+				if s < numLiterals {
+					if g.fixed {
+						p := g.literal | s<<8
+						pix[i] = p
+						if cache != nil {
+							cache[cacheIndex(p, cacheBits)&uint32(len(cache)-1)] = p
+						}
+						i++
+						continue
+					}
+					// All four codes take up to 60 bits.
+					red, k := g.red.next(bits, sub)
+					bits >>= k & 63
+					n -= k
+					blue, k := g.blue.next(bits, sub)
+					bits >>= k & 63
+					n -= k
+					if n < maxCodeLength {
+						d.r.pos, d.r.bits, d.r.n = pos, bits, n
+						d.r.fill()
+						pos, bits, n = d.r.pos, d.r.bits, d.r.n
+					}
+					alpha, k := g.alpha.next(bits, sub)
+					bits >>= k & 63
+					n -= k
+					p := alpha<<24 | red<<16 | s<<8 | blue
+					pix[i] = p
+					if cache != nil {
+						cache[cacheIndex(p, cacheBits)&uint32(len(cache)-1)] = p
+					}
+					i++
+					continue
+				}
 			}
+
+			if s >= numLiterals+numLengthCodes {
+				p := cache[s-numLiterals-numLengthCodes]
+				pix[i] = p
+				// This matters only for zeros from where nothing was stored.
+				cache[cacheIndex(p, cacheBits)&uint32(len(cache)-1)] = p
+				i++
+				continue
+			}
+
+			d.r.pos, d.r.bits, d.r.n = pos, bits, n
+			length := readPrefixed(&d.r, s-numLiterals)
+			d.r.fill()
+			dist := distanceFromCode(readPrefixed(&d.r, g.dist.read(&d.r, sub)), width)
+			if dist > i || length > len(pix)-i || d.r.overrun() {
+				return errFormat
+			}
+			pos, bits, n = d.r.pos, d.r.bits, d.r.n
+			copyPixels(pix[i-dist:i+length], dist)
+			if cache != nil {
+				// If the copy repeats itself, the last round decides.
+				last := ^pix[i]
+				for _, p := range pix[i+max(length-dist, 0) : i+length] {
+					if p != last {
+						last = p
+						cache[cacheIndex(p, cacheBits)&uint32(len(cache)-1)] = p
+					}
+				}
+			}
+			i += length
 		}
-		i += n
-		x += n
-		for x >= width {
-			x -= width
-			y++
-		}
-		if x&regionMask != 0 && regions != nil && i < len(pix) {
-			g = groups[regions[y>>regionBits*regionsPerRow+x>>regionBits]]
+		x += i - start
+		if x >= width {
+			y += x / width
+			x %= width
+			if pos-int(n>>3) > len(data) {
+				return errTruncated
+			}
 		}
 	}
-	d.r = r
-	if r.overrun() {
+	d.r.pos, d.r.bits, d.r.n = pos, bits, n
+	if d.r.overrun() {
 		return errTruncated
 	}
 	return nil
+}
+
+// copyPixels fills everything after the first dist pixels by repeating them.
+func copyPixels(pix []uint32, dist int) {
+	if n := len(pix) - dist; n <= 8 {
+		for i, p := range pix[:n] {
+			pix[dist+i] = p
+		}
+		return
+	}
+	// What is done can serve as the source.
+	for k := dist; k < len(pix); k *= 2 {
+		copy(pix[k:], pix[:k])
+	}
 }
 
 func readPrefixed(r *bitReader, symbol uint32) int {
@@ -299,7 +426,7 @@ func (d *decoder) readCode(t *codeTable, lengths []uint8) error {
 			}
 			lengths[s] = 1
 		}
-		return t.build(lengths)
+		return d.build(t, lengths)
 	}
 
 	var meta [19]uint8
@@ -307,7 +434,7 @@ func (d *decoder) readCode(t *codeTable, lengths []uint8) error {
 		meta[i] = uint8(r.read(3))
 	}
 	var mt codeTable
-	if err := mt.build(meta[:]); err != nil {
+	if err := d.build(&mt, meta[:]); err != nil {
 		return err
 	}
 	symbols := len(lengths)
@@ -320,7 +447,7 @@ func (d *decoder) readCode(t *codeTable, lengths []uint8) error {
 	previous := uint8(8)
 	for i := 0; i < len(lengths) && symbols > 0; symbols-- {
 		r.fill()
-		s := mt.next(r)
+		s := mt.read(r, nil)
 		if s < 16 {
 			lengths[i] = uint8(s)
 			i++
@@ -349,34 +476,46 @@ func (d *decoder) readCode(t *codeTable, lengths []uint8) error {
 	if r.overrun() {
 		return errTruncated
 	}
-	return t.build(lengths)
+	return d.build(t, lengths)
 }
 
-// A codeTable decodes a prefix code. Its first entries are indexed by up to
-// rootBits bits of input. An entry holds the symbol in its upper 24 bits and
-// the code length below. For longer codes it holds the position of a second
-// table, and subTable plus the number of bits that index it.
-type codeTable []uint32
+// A codeTable decodes a prefix code. The next rootBits bits of input index the
+// root table. An entry holds the symbol in its upper 24 bits and the code length
+// below. For longer codes it holds the position of a second table in decoder.sub,
+// and subTable plus the number of bits that index it.
+type codeTable struct {
+	root    [1 << rootBits]uint32
+	longest int // code length
+}
 
 const (
 	rootBits = 8
 	subTable = 0x80
 )
 
-// next decodes a symbol. The reader must have maxCodeLength bits available.
-func (t codeTable) next(r *bitReader) uint32 {
-	e := t[r.bits&uint64(min(len(t), 1<<rootBits)-1)]
+// next returns the symbol that bits start with, and its length. There must be
+// maxCodeLength bits.
+func (t *codeTable) next(bits uint64, sub []uint32) (symbol uint32, length uint) {
+	e := t.root[bits&(1<<rootBits-1)]
 	if e&subTable != 0 {
-		r.bits >>= rootBits
-		r.n -= rootBits
-		e = t[uint64(e>>8)+r.bits&(1<<(e&15)-1)]
+		return nextLong(bits, sub, e)
 	}
-	r.bits >>= e & 15
-	r.n -= uint(e & 15)
-	return e >> 8
+	return e >> 8, uint(e & 15)
 }
 
-func (t *codeTable) build(lengths []uint8) error {
+func nextLong(bits uint64, sub []uint32, e uint32) (symbol uint32, length uint) {
+	e = sub[uint64(e>>8)+bits>>rootBits&(1<<(e&15)-1)]
+	return e >> 8, rootBits + uint(e&15)
+}
+
+// read takes a symbol from r, which must have maxCodeLength bits available.
+func (t *codeTable) read(r *bitReader, sub []uint32) uint32 {
+	s, n := t.next(r.bits, sub)
+	r.take(int(n))
+	return s
+}
+
+func (d *decoder) build(t *codeTable, lengths []uint8) error {
 	var count [maxCodeLength + 1]int
 	for _, n := range lengths {
 		count[n&15]++
@@ -393,7 +532,9 @@ func (t *codeTable) build(lengths []uint8) error {
 	if total == 1 {
 		for s, n := range lengths {
 			if n > 0 {
-				*t = codeTable{uint32(s) << 8}
+				for i := range t.root {
+					t.root[i] = uint32(s) << 8
+				}
 			}
 		}
 		return nil
@@ -407,7 +548,7 @@ func (t *codeTable) build(lengths []uint8) error {
 	for n := 1; n <= maxCodeLength; n++ {
 		offset[n+1] = offset[n] + count[n]
 	}
-	sorted := make([]uint16, total)
+	sorted := d.symbols[:total]
 	for s, n := range lengths {
 		if n > 0 {
 			sorted[offset[n]] = uint16(s)
@@ -415,23 +556,22 @@ func (t *codeTable) build(lengths []uint8) error {
 		}
 	}
 
-	root := min(longest, rootBits)
-	table := make(codeTable, 1<<root)
+	t.longest = longest
 	code, k := uint32(0), 0 // code is bit-reversed
 	sub, subBits, prefix := 0, 0, uint32(1<<rootBits)
 	for n := 1; n <= longest; n++ {
 		for ; count[n] > 0; count[n]-- {
 			entry := uint32(sorted[k]) << 8
 			k++
-			if n <= root {
-				for i := code; i < 1<<root; i += 1 << n {
-					table[i] = entry | uint32(n)
+			if n <= rootBits {
+				for i := code; i < 1<<rootBits; i += 1 << n {
+					t.root[i] = entry | uint32(n)
 				}
 			} else {
-				if p := code & (1<<root - 1); p != prefix {
+				if p := code & (1<<rootBits - 1); p != prefix {
 					// Size the table for all codes with this prefix.
 					prefix = p
-					subBits = n - root
+					subBits = n - rootBits
 					left := 1 << subBits
 					for m := n; m < longest; {
 						left -= count[m]
@@ -442,12 +582,12 @@ func (t *codeTable) build(lengths []uint8) error {
 						subBits++
 						left <<= 1
 					}
-					sub = len(table)
-					table = append(table, make(codeTable, 1<<subBits)...)
-					table[p] = uint32(sub)<<8 | subTable | uint32(subBits)
+					sub = len(d.sub)
+					d.sub = append(d.sub, make([]uint32, 1<<subBits)...)
+					t.root[p] = uint32(sub)<<8 | subTable | uint32(subBits)
 				}
-				for i := code >> root; i < 1<<subBits; i += 1 << (n - root) {
-					table[sub+int(i)] = entry | uint32(n-root)
+				for i := code >> rootBits; i < 1<<subBits; i += 1 << (n - rootBits) {
+					d.sub[sub+int(i)] = entry | uint32(n-rootBits)
 				}
 			}
 			// Increment the reversed code.
@@ -459,28 +599,33 @@ func (t *codeTable) build(lengths []uint8) error {
 			code |= bit
 		}
 	}
-	*t = table
 	return nil
 }
 
-func undoPredictor(pix []uint32, width, bits int, modes []uint32) {
-	pix[0] = addPixels(pix[0], black)
-	for x := 1; x < width; x++ {
-		pix[x] = addPixels(pix[x], pix[x-1])
-	}
-	perRow := tiles(width, bits)
-	for y := 1; y*width < len(pix); y++ {
-		// The row above, one pixel to the left. For the last pixel, the one
-		// above to the right is the first one of the current row.
-		o := y * width
-		pix[o] = addPixels(pix[o], pix[o-width])
-		rowModes := modes[y>>bits*perRow:][:perRow]
-		for x := 1; x < width; {
-			end := min((x>>bits+1)<<bits, width)
-			mode := rowModes[x>>bits] >> 8 & 15
-			undoPredictorRun(pix[o+x-1:o+end], pix[o-width+x-1:o-width+end+1], int(mode))
-			x = end
+// undoPredictor restores rows from row y on. The row before them is in above,
+// which has room for one more pixel.
+func (t *transform) undoPredictor(rows []uint32, y int, above []uint32) {
+	width := t.width
+	perRow := tiles(width, t.bits)
+	for ; len(rows) > 0; rows = rows[width:] {
+		if y == 0 {
+			rows[0] = addPixels(rows[0], black)
+			undoPredictorRun(rows[:width], above, 1)
+		} else {
+			// For the last pixel, the one above to the right is the first one
+			// of the current row.
+			rows[0] = addPixels(rows[0], above[0])
+			above = above[:width+1]
+			above[width] = rows[0]
+			modes := t.data[y>>t.bits*perRow:][:perRow]
+			for x := 1; x < width; {
+				end := min((x>>t.bits+1)<<t.bits, width)
+				undoPredictorRun(rows[x-1:end], above[x-1:end+1], int(modes[x>>t.bits]>>8&15))
+				x = end
+			}
 		}
+		above = rows
+		y++
 	}
 }
 
@@ -488,7 +633,7 @@ func undoPredictor(pix []uint32, width, bits int, modes []uint32) {
 func undoPredictorRun(row, top []uint32, mode int) {
 	n := len(row)
 	top = top[:n+1]
-	if done := dsp.AddPrediction(row[1:], top[1:], top, top[2:], mode); done > 0 {
+	if done := dsp.AddPrediction(row[1:], row[0], top[1:], top, top[2:], mode); done > 0 {
 		row, top = row[done:], top[done:]
 		n -= done
 	}
@@ -561,14 +706,17 @@ func undoPredictorRun(row, top []uint32, mode int) {
 	}
 }
 
-func undoCrossColor(pix []uint32, width, bits int, multipliers []uint32) {
-	perRow := tiles(width, bits)
-	for y := 0; y*width < len(pix); y++ {
-		row := pix[y*width:][:width]
-		ms := multipliers[y>>bits*perRow:][:perRow]
+// undoCrossColor restores rows from row y on.
+func (t *transform) undoCrossColor(rows []uint32, y int) {
+	width := t.width
+	perRow := tiles(width, t.bits)
+	for ; len(rows) > 0; rows = rows[width:] {
+		row := rows[:width]
+		multipliers := t.data[y>>t.bits*perRow:][:perRow]
+		y++
 		for x := 0; x < width; {
-			end := min(x+1<<bits, width)
-			m := ms[x>>bits]
+			end := min(x+1<<t.bits, width)
+			m := multipliers[x>>t.bits]
 			if m&^black == 0 {
 				x = end
 				continue
@@ -586,28 +734,31 @@ func undoCrossColor(pix []uint32, width, bits int, multipliers []uint32) {
 	}
 }
 
-func undoPalette(packed []uint32, width, height, bits int, colors []uint32) []uint32 {
+// undoPalette returns the colors of rows of indices, in out if they were packed.
+func (t *transform) undoPalette(rows, out []uint32) []uint32 {
 	var palette [256]uint32
-	copy(palette[:], colors)
-	if bits == 0 {
-		for i, p := range packed {
-			packed[i] = palette[p>>8&255]
+	copy(palette[:], t.data)
+	if t.bits == 0 {
+		for i, p := range rows {
+			rows[i] = palette[p>>8&255]
 		}
-		return packed
+		return rows
 	}
-	pix := make([]uint32, width*height)
-	packedWidth := tiles(width, bits)
-	indexBits := 8 >> bits
-	for y := range height {
-		src := packed[y*packedWidth:][:packedWidth]
-		p := uint32(0)
-		for x := range pix[y*width:][:width] {
-			if x&(1<<bits-1) == 0 {
-				p = src[x>>bits] >> 8 & 255
+	packedWidth := tiles(t.width, t.bits)
+	out = out[:len(rows)/packedWidth*t.width]
+	indexBits := 8 >> t.bits
+	perPixel := 1 << t.bits
+	for dst := out; len(dst) > 0; dst, rows = dst[t.width:], rows[packedWidth:] {
+		row := dst[:t.width]
+		for _, p := range rows[:packedWidth] {
+			p >>= 8
+			group := row[:min(perPixel, len(row))]
+			for i := range group {
+				group[i] = palette[p&(1<<indexBits-1)]
+				p >>= indexBits
 			}
-			pix[y*width+x] = palette[p&(1<<indexBits-1)]
-			p >>= indexBits
+			row = row[len(group):]
 		}
 	}
-	return pix
+	return out
 }

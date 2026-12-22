@@ -268,19 +268,26 @@ func bins4SIMD(c *[4]Block) {
 	}
 }
 
-// expandSIMD converts whole vectors and returns the number of samples done.
+// expandSIMD converts whole vectors and returns the number of samples done. The
+// scale and the rounding have 16 bits. Adding up what their bytes contribute
+// separately stays within 16 bits as well.
 func expandSIMD(p []byte, k *expandConsts) int {
 	black := archsimd.BroadcastUint8x16(k.black)
-	scale := archsimd.BroadcastUint16x8(k.scale)
+	high := archsimd.BroadcastUint16x8(k.scale >> 8)
+	low := archsimd.BroadcastUint16x8(k.scale & 255)
+	roundHigh := archsimd.BroadcastUint16x8(k.round >> 8)
+	roundLow := archsimd.BroadcastUint16x8(k.round & 255)
 	offset := archsimd.BroadcastInt16x8(int16(k.offset))
-	round := archsimd.BroadcastUint32x4(k.round)
+	expand := func(v i16x8) u8x16 {
+		w := v.ToBits()
+		w = w.Mul(high).Add(w.Mul(low).Add(roundLow).ShiftAllRight(8)).Add(roundHigh).ShiftAllRight(8)
+		return v.Add(w.BitsToInt16()).Sub(offset).SaturateToUint8()
+	}
 	n := 0
 	for ; len(p) >= 16; p = p[16:] {
 		q := (*[16]byte)(p)
 		lo, hi := widen(archsimd.LoadUint8x16Array(q).SubSaturated(black))
-		lo = lo.Add(mulAddHigh(lo.ToBits(), scale, round, round).BitsToInt16()).Sub(offset)
-		hi = hi.Add(mulAddHigh(hi.ToBits(), scale, round, round).BitsToInt16()).Sub(offset)
-		joinHalves(lo.SaturateToUint8(), hi.SaturateToUint8()).StoreArray(q)
+		joinHalves(expand(lo), expand(hi)).StoreArray(q)
 		n += 16
 	}
 	return n

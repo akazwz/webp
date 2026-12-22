@@ -35,7 +35,7 @@ func TestRoundTrip(t *testing.T) {
 			}
 			for effort := EffortFast; effort <= EffortBest; effort++ {
 				data := Encode(pix, w, h, effort)
-				got, c, err := Decode(data)
+				got, c, err := decode(data)
 				if err != nil {
 					t.Fatalf("%s %dx%d effort %d: %v", name, w, h, effort, err)
 				}
@@ -77,4 +77,11 @@ func TestCodeLengths(t *testing.T) {
 			t.Errorf("limit %d: incomplete code", limit)
 		}
 	}
+}
+
+func decode(data []byte) (pix []uint32, c Config, err error) {
+	if c, err = DecodeConfig(data); err == nil {
+		err = Decode(data, func(rows []uint32) { pix = append(pix, rows...) })
+	}
+	return pix, c, err
 }

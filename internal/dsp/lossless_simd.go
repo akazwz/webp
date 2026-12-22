@@ -105,6 +105,98 @@ func addPredictionSIMD(pix, top, topLeft, topRight []uint32, mode int) int {
 	return n
 }
 
+var shuffles = struct{ next, last, second, green [16]uint8 }{
+	next:   [16]uint8{255, 255, 255, 255, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11},
+	last:   [16]uint8{12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15, 12, 13, 14, 15},
+	second: [16]uint8{255, 255, 255, 255, 255, 255, 255, 255, 4, 5, 6, 7, 4, 5, 6, 7},
+	green:  [16]uint8{1, 255, 1, 255, 5, 255, 5, 255, 9, 255, 9, 255, 13, 255, 13, 255},
+}
+
+// addFromLeftSIMD handles modes where each pixel depends on the one before. It
+// computes four at a time, and that four times, each time getting one more right.
+func addFromLeftSIMD(pix []uint32, left uint32, top, topLeft []uint32, mode int) int {
+	n := len(pix) &^ 3
+	top, topLeft = top[:n], topLeft[:n]
+	switch mode {
+	case 1:
+		last, second := archsimd.LoadUint8x16Array(&shuffles.last), archsimd.LoadUint8x16Array(&shuffles.second)
+		l := archsimd.BroadcastUint32x4(left).ReshapeToUint8s()
+		for i := 0; i+4 <= n; i += 4 {
+			v := loadPixels(pix[i:])
+			v = v.Add(v.ReshapeToUint64s().ShiftAllLeft(32).ReshapeToUint8s())
+			v = v.Add(lookup(v, second)).Add(l)
+			v.ReshapeToUint32s().StoreArray((*[4]uint32)(pix[i:]))
+			l = lookup(v, last)
+		}
+	case 11:
+		next := archsimd.LoadUint8x16Array(&shuffles.next)
+		for i := 0; i+4 <= n; i += 4 {
+			v, t, tl := loadPixels(pix[i:]), loadPixels(top[i:]), loadPixels(topLeft[i:])
+			toTop := sumPixels(absDiff16(t, tl))
+			vt, vl := v.Add(t), v
+			var zero archsimd.Uint32x4
+			first := zero.SetElem(0, left).ReshapeToUint8s()
+			l := first
+			var out u8x16
+			for range 4 {
+				closerLeft := sumPixels(absDiff16(l, tl)).Greater(toTop)
+				out = vl.Add(l).ReshapeToUint32s().IfElse(closerLeft, vt.ReshapeToUint32s()).ReshapeToUint8s()
+				l = lookup(out, next).Or(first)
+			}
+			out.ReshapeToUint32s().StoreArray((*[4]uint32)(pix[i:]))
+			left = pix[i+3]
+		}
+	case 12:
+		next := archsimd.LoadUint8x16Array(&shuffles.next)
+		for i := 0; i+4 <= n; i += 4 {
+			v := loadPixels(pix[i:])
+			t0, t1 := widen(loadPixels(top[i:]))
+			c0, c1 := widen(loadPixels(topLeft[i:]))
+			d0, d1 := t0.Sub(c0), t1.Sub(c1)
+			var zero archsimd.Uint32x4
+			first := zero.SetElem(0, left).ReshapeToUint8s()
+			l := first
+			var out u8x16
+			for range 4 {
+				l0, l1 := widen(l)
+				out = v.Add(joinHalves(l0.Add(d0).SaturateToUint8(), l1.Add(d1).SaturateToUint8()))
+				l = lookup(out, next).Or(first)
+			}
+			out.ReshapeToUint32s().StoreArray((*[4]uint32)(pix[i:]))
+			left = pix[i+3]
+		}
+	case 13:
+		one := archsimd.BroadcastUint8x16(1)
+		next := archsimd.LoadUint8x16Array(&shuffles.next)
+		for i := 0; i+4 <= n; i += 4 {
+			v, t := loadPixels(pix[i:]), loadPixels(top[i:])
+			c0, c1 := widen(loadPixels(topLeft[i:]))
+			var zero archsimd.Uint32x4
+			first := zero.SetElem(0, left).ReshapeToUint8s()
+			l := first
+			var out u8x16
+			for range 4 {
+				a0, a1 := widen(averageDown(l, t, one))
+				out = v.Add(joinHalves(a0.Add(halve(a0.Sub(c0))).SaturateToUint8(), a1.Add(halve(a1.Sub(c1))).SaturateToUint8()))
+				l = lookup(out, next).Or(first)
+			}
+			out.ReshapeToUint32s().StoreArray((*[4]uint32)(pix[i:]))
+			left = pix[i+3]
+		}
+	}
+	return n
+}
+
+func addGreenSIMD(pix []uint32) int {
+	green := archsimd.LoadUint8x16Array(&shuffles.green)
+	n := len(pix) &^ 3
+	for i := 0; i+4 <= n; i += 4 {
+		v := loadPixels(pix[i:])
+		v.Add(lookup(v, green)).ReshapeToUint32s().StoreArray((*[4]uint32)(pix[i:]))
+	}
+	return n
+}
+
 func addScaledSIMD(pix []uint32, greenToRed, greenToBlue, redToBlue int8) int {
 	// Each pixel is two elements, green and blue below alpha and red. The
 	// products of signed bytes fit 16 bits.

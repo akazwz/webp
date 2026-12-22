@@ -3,6 +3,8 @@ package vp8l
 import (
 	"math/rand/v2"
 	"testing"
+
+	"github.com/akazwz/webp/internal/dsp"
 )
 
 // TestPredictRow compares rows, which use SIMD, with single pixels, which are
@@ -58,9 +60,14 @@ func TestUndoTransforms(t *testing.T) {
 		}
 		m := []uint32{r.Uint32()}
 		got, want := row, row
-		undoCrossColor(got[:], len(got), 5, m)
+		dsp.AddGreen(got[:])
+		subtractGreen(got[:])
+		if got != row {
+			t.Fatalf("green: got %08x, want %08x", got, row)
+		}
+		(&transform{bits: 5, width: len(got), data: m}).undoCrossColor(got[:], 0)
 		for i := range want {
-			undoCrossColor(want[i:i+1], 1, 5, m)
+			(&transform{bits: 5, width: 1, data: m}).undoCrossColor(want[i:i+1], 0)
 		}
 		if got != want {
 			t.Fatalf("multipliers %08x: got %08x, want %08x", m, got, want)
