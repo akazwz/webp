@@ -3,6 +3,8 @@ package vp8l
 import (
 	"cmp"
 	"slices"
+
+	"webp/internal/dsp"
 )
 
 // predictRow writes the residuals of row[from:to] under a predictor mode.
@@ -13,6 +15,13 @@ func predictRow(out, row, top []uint32, from, to, mode int) {
 	cur, left := row[from:to], row[from-1:to-1]
 	// top may extend into the current row, by one pixel.
 	t, tl, tr := top[from:to], top[from-1:to-1], top[from+1:to+1]
+	if done := dsp.PixelResiduals(out, cur, left, t, tl, tr, mode); done > 0 {
+		if done == n {
+			return
+		}
+		out, cur, left, t, tl, tr = out[done:], cur[done:], left[done:], t[done:], tl[done:], tr[done:]
+		n -= done
+	}
 	cur, left, t, tl, tr = cur[:n], left[:n], t[:n], tl[:n], tr[:n]
 	switch mode {
 	case 0:
@@ -151,8 +160,19 @@ func predict(pix []uint32, width, height, bits int, modes []int) (residuals, til
 			tileModes[i] = black
 			continue
 		}
+		tried := modes
+		if uniform(pix, width, x0, y0, x1, y1) {
+			// All modes but the first predict perfectly.
+			nearby := 1
+			if i%perRow > 0 && tileModes[i-1] != black {
+				nearby = int(tileModes[i-1] >> 8 & 15)
+			} else if i >= perRow && tileModes[i-perRow] != black {
+				nearby = int(tileModes[i-perRow] >> 8 & 15)
+			}
+			tried = []int{nearby}
+		}
 		bestMode, bestCost := 0, float32(maxCost)
-		for _, mode := range modes {
+		for _, mode := range tried {
 			for _, k := range channels {
 				counts[k] = [256]uint32{}
 			}
@@ -198,6 +218,20 @@ func predict(pix []uint32, width, height, bits int, modes []int) (residuals, til
 	return residuals, tileModes
 }
 
+// uniform reports whether a tile and all pixels that predict it are the same.
+func uniform(pix []uint32, width, x0, y0, x1, y1 int) bool {
+	color := pix[y0*width+x0]
+	for y := y0 - 1; y < y1; y++ {
+		// The pixel above right of the last column may be in the next row.
+		for _, p := range pix[y*width+x0-1 : min(y*width+x1+1, y1*width)] {
+			if p != color {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // decorrelate replaces red and blue in pix by their difference from what the
 // other channels suggest, and returns the image of multipliers.
 func decorrelate(pix []uint32, width, height, bits, steps int) []uint32 {
@@ -205,13 +239,29 @@ func decorrelate(pix []uint32, width, height, bits, steps int) []uint32 {
 	multipliers := make([]uint32, perRow*tiles(height, bits))
 	var totalRed, totalBlue runningCounts
 	size := 1 << bits
-	tile := make([]uint32, 0, size*size)
+	// The channels of a tile. Those that predict others are signed.
+	planes := make([]int16, 5*size*size)
+	red, blue := planes[:size*size], planes[size*size:][:size*size]
+	signedRed, signedGreen := planes[2*size*size:][:size*size], planes[3*size*size:][:size*size]
+	out := planes[4*size*size:]
+	// count sets out for the n pixels of a tile and counts the values.
+	count := func(n int, v []int16, green, red int) (c [256]uint32) {
+		dsp.SubtractScaled(out[:(n+7)&^7], v, signedGreen, signedRed, int8(green), int8(red))
+		for _, r := range out[:n] {
+			c[uint8(r)]++
+		}
+		return
+	}
 	for i := range multipliers {
 		x0, y0 := i%perRow<<bits, i/perRow<<bits
 		x1, y1 := min(x0+size, width), min(y0+size, height)
-		tile = tile[:0]
+		n := 0
 		for y := y0; y < y1; y++ {
-			tile = append(tile, pix[y*width+x0:y*width+x1]...)
+			for _, p := range pix[y*width+x0 : y*width+x1] {
+				red[n], blue[n] = int16(uint8(p>>16)), int16(uint8(p))
+				signedRed[n], signedGreen[n] = int16(int8(p>>16)), int16(int8(p>>8))
+				n++
+			}
 		}
 		left, above := uint32(0), uint32(0)
 		if i%perRow > 0 {
@@ -234,19 +284,11 @@ func decorrelate(pix []uint32, width, height, bits, steps int) []uint32 {
 			return
 		}
 		redCost := func(greenToRed int) float32 {
-			var c [256]uint32
-			m := int8(greenToRed)
-			for _, p := range tile {
-				c[uint8(int32(p>>16)-colorDelta(m, uint8(p>>8)))]++
-			}
+			c := count(n, red, greenToRed, 0)
 			return totalRed.combinedEntropy(&c) - smallBonus(&c, 3) - bonus(greenToRed, 0)
 		}
 		blueCost := func(greenToBlue, redToBlue int) float32 {
-			var c [256]uint32
-			g, r := int8(greenToBlue), int8(redToBlue)
-			for _, p := range tile {
-				c[uint8(int32(p)-colorDelta(g, uint8(p>>8))-colorDelta(r, uint8(p>>16)))]++
-			}
+			c := count(n, blue, greenToBlue, redToBlue)
 			return totalBlue.combinedEntropy(&c) - smallBonus(&c, 3) - bonus(greenToBlue, 8) - bonus(redToBlue, 16)
 		}
 
@@ -281,15 +323,15 @@ func decorrelate(pix []uint32, width, height, bits, steps int) []uint32 {
 		}
 
 		multipliers[i] = black | uint32(uint8(redToBlue))<<16 | uint32(uint8(greenToBlue))<<8 | uint32(uint8(greenToRed))
-		var reds, blues [256]uint32
+		reds := count(n, red, greenToRed, 0)
+		copy(red, out[:n])
+		blues := count(n, blue, greenToBlue, redToBlue)
+		k := 0
 		for y := y0; y < y1; y++ {
-			for x, p := range pix[y*width+x0 : y*width+x1] {
-				green, red := uint8(p>>8), uint8(p>>16)
-				r := uint8(int32(red) - colorDelta(int8(greenToRed), green))
-				b := uint8(int32(p) - colorDelta(int8(greenToBlue), green) - colorDelta(int8(redToBlue), red))
-				reds[r]++
-				blues[b]++
-				pix[y*width+x0+x] = p&^oddBytes | uint32(r)<<16 | uint32(b)
+			row := pix[y*width+x0 : y*width+x1]
+			for x, p := range row {
+				row[x] = p&^oddBytes | uint32(uint8(red[k]))<<16 | uint32(uint8(out[k]))
+				k++
 			}
 		}
 		totalRed.add(&reds)

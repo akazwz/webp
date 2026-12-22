@@ -332,3 +332,21 @@ func TestColorConversionsMatch(t *testing.T) {
 		}
 	}
 }
+
+func TestSubtractScaledMatches(t *testing.T) {
+	r := rand.New(rand.NewPCG(15, 16))
+	for range 20000 {
+		var v, a, b, out [16]int16
+		for i := range v {
+			v[i], a[i], b[i] = int16(r.IntN(256)), int16(r.IntN(256)-128), int16(r.IntN(256)-128)
+		}
+		ma, mb := int8(r.IntN(256)-128), int8(r.IntN(256)-128)
+		SubtractScaled(out[:], v[:], a[:], b[:], ma, mb)
+		for i := range out {
+			want := int(v[i]) - int(a[i])*int(ma)>>5 - int(b[i])*int(mb)>>5
+			if int(out[i]) != want {
+				t.Fatalf("%d - %d*%d - %d*%d: got %d, want %d", v[i], a[i], ma, b[i], mb, out[i], want)
+			}
+		}
+	}
+}

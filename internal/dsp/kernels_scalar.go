@@ -19,3 +19,7 @@ func predict4SIMD(dst []byte, border *[16]byte, mode int) { panic("dsp: no SIMD"
 func predictAll4SIMD(dst []byte, border *[16]byte)        { panic("dsp: no SIMD") }
 func expandSIMD(p []byte, k *expandConsts) int            { panic("dsp: no SIMD") }
 func lumaSIMD(dst, rgba []byte) int                       { panic("dsp: no SIMD") }
+func pixelResidualsSIMD(out, cur, left, top, topLeft, topRight []uint32, mode int) int {
+	panic("dsp: no SIMD")
+}
+func subtractScaledSIMD(out, v, a, b []int16, ma, mb int8) { panic("dsp: no SIMD") }

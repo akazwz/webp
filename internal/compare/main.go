@@ -1,6 +1,6 @@
 // Compare measures this library against the cwebp and dwebp tools of libwebp.
 //
-//	go run ./internal/compare [image files]
+//	go run ./internal/compare [-only regexp] [image files]
 //
 // Without arguments it uses a synthetic image. Times are the best of a few
 // runs. Those of libwebp are what its tools report for the coding alone,
@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"time"
 
@@ -30,12 +31,14 @@ import (
 	"webp/internal/testimage"
 )
 
-// settings pairs our options with the closest ones of cwebp.
-var settings = []struct {
+// A setting pairs our options with the closest ones of cwebp.
+type setting struct {
 	name  string
 	ours  webp.Options
 	cwebp []string
-}{
+}
+
+var settings = []setting{
 	{"lossy, speed", webp.Options{Compression: webp.BestSpeed}, []string{"-q", "75", "-m", "2"}},
 	{"lossy, default", webp.Options{}, []string{"-q", "75", "-m", "4"}},
 	{"lossy, best", webp.Options{Compression: webp.BestCompression}, []string{"-q", "75", "-m", "6"}},
@@ -43,6 +46,8 @@ var settings = []struct {
 	{"lossless, default", webp.Options{Lossless: true}, []string{"-lossless", "-exact", "-q", "75", "-m", "4"}},
 	{"lossless, best", webp.Options{Lossless: true, Compression: webp.BestCompression}, []string{"-lossless", "-exact", "-q", "100", "-m", "6"}},
 }
+
+var only = flag.String("only", "", "compare only settings that match this `regexp`")
 
 func main() {
 	log.SetFlags(0)
@@ -63,6 +68,11 @@ func main() {
 }
 
 func run(dir string, files []string) error {
+	filter, err := regexp.Compile(*only)
+	if err != nil {
+		return err
+	}
+	settings = slices.DeleteFunc(settings, func(s setting) bool { return !filter.MatchString(s.name) })
 	if len(files) == 0 {
 		return compare(dir, "synthetic image", testimage.Photo(1024, 768))
 	}

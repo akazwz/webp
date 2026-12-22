@@ -42,5 +42,5 @@ description = "Measure the speed of this library"
 run = "go test -run '^$' -bench . ."
 
 [tasks.compare]
-description = "Compare size, quality and speed with libwebp; takes image files as arguments"
+description = "Compare size, quality and speed with libwebp; takes image files, and -only to select settings"
 run = "go run ./internal/compare"
