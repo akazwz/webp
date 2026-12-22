@@ -3,7 +3,7 @@ package vp8
 import (
 	"math"
 
-	"webp/internal/dsp"
+	"github.com/akazwz/webp/internal/dsp"
 )
 
 // Tuning constants of libwebp's default configuration.

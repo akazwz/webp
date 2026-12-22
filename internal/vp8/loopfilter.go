@@ -1,6 +1,6 @@
 package vp8
 
-import "webp/internal/dsp"
+import "github.com/akazwz/webp/internal/dsp"
 
 // A loopFilter holds the parameters for filtering a macroblock. Differences
 // between samples must not exceed the limits for an edge to be filtered.

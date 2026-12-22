@@ -1,6 +1,6 @@
 package vp8
 
-import "webp/internal/dsp"
+import "github.com/akazwz/webp/internal/dsp"
 
 // analyze measures how well each macroblock compresses and groups them into
 // segments, so that bits go where artifacts would be visible.

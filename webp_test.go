@@ -11,8 +11,8 @@ import (
 	"sync"
 	"testing"
 
-	"webp/internal/dsp"
-	"webp/internal/testimage"
+	"github.com/akazwz/webp/internal/dsp"
+	"github.com/akazwz/webp/internal/testimage"
 )
 
 func encode(t testing.TB, m image.Image, o *Options) []byte {
@@ -184,6 +184,18 @@ func TestYCbCr(t *testing.T) {
 	for i := range y {
 		if limitedY[fullY[i]] != y[i] || limitedC[fullC[i]] != c[i] {
 			t.Errorf("conversion of %d and %d is not stable", y[i], c[i])
+		}
+	}
+}
+
+// TestReproducible checks that the output is the same on all platforms.
+func TestReproducible(t *testing.T) {
+	t.Parallel()
+	m := testimage.WithAlpha(testimage.Photo(400, 300))
+	for i, want := range []uint32{0xd84ff391, 0x5390d238, 0xde9a7bdb, 0x0c16c5a3, 0x07382549, 0xc5207dd9} {
+		o := Options{Lossless: i%2 != 0, Compression: levels[i/2]}
+		if got := crc32.ChecksumIEEE(encode(t, m, &o)); got != want {
+			t.Errorf("%+v: checksum %#08x, want %#08x", o, got, want)
 		}
 	}
 }

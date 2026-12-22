@@ -15,9 +15,9 @@ import (
 	"image/color"
 	"io"
 
-	"webp/internal/dsp"
-	"webp/internal/vp8"
-	"webp/internal/vp8l"
+	"github.com/akazwz/webp/internal/dsp"
+	"github.com/akazwz/webp/internal/vp8"
+	"github.com/akazwz/webp/internal/vp8l"
 )
 
 func init() {

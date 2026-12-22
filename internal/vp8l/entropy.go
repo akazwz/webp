@@ -5,6 +5,10 @@ import (
 	"math/bits"
 )
 
+// On some processors, Go fuses a product and a sum into one operation, which
+// rounds differently. The conversions of products to float32 below prevent that,
+// so that the output does not depend on the processor.
+
 // xlogx returns v*log2(v).
 func xlogx(v uint32) float32 {
 	if v < uint32(len(xlogxTable)) {
@@ -14,7 +18,7 @@ func xlogx(v uint32) float32 {
 	shift := bits.Len32(v) - 12
 	m := v >> shift
 	rest := float32(v&(1<<shift-1)) / float32(v)
-	return float32(v) * (float32(shift) + xlogxTable[m&4095]/float32(m) + rest*(math.Log2E*(1+rest/2)))
+	return float32(float32(v) * (float32(shift) + xlogxTable[m&4095]/float32(m) + float32(rest*float32(math.Log2E*(1+rest/2)))))
 }
 
 var xlogxTable = func() (t [4096]float32) {
@@ -137,7 +141,7 @@ func codeCost(a, b []uint32) float32 {
 		// take one bit on top of a code of their own.
 		bits = float32(total) + xlogx(total-peak) - (sum - xlogx(peak))
 	}
-	return bits + 40 + 3.2*float32(used) + 2.5*float32(changes)
+	return bits + 40 + float32(3.2*float32(used)) + float32(2.5*float32(changes))
 }
 
 // A histogram counts the symbols of the five prefix codes. The green code
@@ -146,6 +150,13 @@ type histogram struct {
 	counts []uint32
 	cost   float32
 	parts  [5]float32
+	extent [5]extent
+}
+
+// An extent tells where the counts of a part are not zero.
+type extent struct {
+	end    int // after the last one
+	single bool
 }
 
 const (
@@ -183,24 +194,53 @@ func (h *histogram) part(i int) []uint32 {
 func (h *histogram) updateCost() {
 	h.cost = 0
 	for i := range h.parts {
-		h.parts[i] = codeCost(h.part(i), nil)
+		p := h.part(i)
+		h.parts[i] = codeCost(p, nil)
 		h.cost += h.parts[i]
+		end := len(p)
+		for end > 0 && p[end-1] == 0 {
+			end--
+		}
+		first := 0
+		for first < end && p[first] == 0 {
+			first++
+		}
+		h.extent[i] = extent{end, first == end-1}
 	}
 }
 
+// empty reports whether nothing was counted before the last updateCost.
+func (h *histogram) empty() bool {
+	for _, e := range h.extent {
+		if e.end > 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // mergedCost returns the cost of h and o together, or something larger than
-// limit once that is certain.
+// limit once that is certain. The costs of both must be up to date.
 func (h *histogram) mergedCost(o *histogram, limit float32) float32 {
 	cost := float32(0)
 	for i := range h.parts {
 		// Merging never makes a part cheaper than its costlier half.
-		cost += max(h.parts[i], o.parts[i]) * 0.99
+		cost += float32(max(h.parts[i], o.parts[i]) * 0.99)
 	}
 	for i := range h.parts {
 		if cost > limit {
 			return cost
 		}
-		cost += codeCost(h.part(i), o.part(i)) - max(h.parts[i], o.parts[i])*0.99
+		least := max(h.parts[i], o.parts[i])
+		c := least
+		// Often there is only one symbol, the same in both.
+		if e, f := h.extent[i], o.extent[i]; !e.single || e != f {
+			p, q := h.part(i), o.part(i)
+			// Beyond the last count is at most one more run of zeros.
+			end := min(max(e.end, f.end)+1, len(p))
+			c = codeCost(p[:end], q[:end])
+		}
+		cost += c - float32(least*0.99)
 	}
 	return cost
 }

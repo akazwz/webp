@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"webp/internal/testimage"
-	"webp/internal/vp8"
+	"github.com/akazwz/webp/internal/testimage"
+	"github.com/akazwz/webp/internal/vp8"
 )
 
 // TestAgainstLibwebp checks that dwebp decodes what Encode writes, and that

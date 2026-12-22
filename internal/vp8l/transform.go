@@ -4,7 +4,7 @@ import (
 	"cmp"
 	"slices"
 
-	"webp/internal/dsp"
+	"github.com/akazwz/webp/internal/dsp"
 )
 
 // predictRow writes the residuals of row[from:to] under a predictor mode.
@@ -113,10 +113,10 @@ func varyingChannels(pix []uint32) []int {
 
 // smallBonus rewards values close to zero, which later stages like.
 func smallBonus(c *[256]uint32, zeroWeight float32) float32 {
-	sum := zeroWeight * float32(c[0])
+	sum := float32(zeroWeight * float32(c[0]))
 	w := float32(0.94)
 	for i := 1; i < 16; i++ {
-		sum += w * float32(c[i]+c[256-i])
+		sum += float32(w * float32(c[i]+c[256-i]))
 		w *= 0.6
 	}
 	return sum / 10

@@ -4,7 +4,7 @@ import (
 	"errors"
 	"math/bits"
 
-	"webp/internal/dsp"
+	"github.com/akazwz/webp/internal/dsp"
 )
 
 var (

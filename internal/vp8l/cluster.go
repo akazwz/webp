@@ -4,11 +4,17 @@ package vp8l
 // saves more than it costs. It returns the merged histograms and the index of
 // the one for each region.
 func cluster(regions []*histogram, cacheBits int) ([]*histogram, []uint32) {
-	groups := make([]*histogram, 0, len(regions))
+	used := make([]*histogram, 0, len(regions))
 	for _, h := range regions {
 		h.updateCost()
+		if !h.empty() {
+			used = append(used, h)
+		}
 	}
-	groups = append(groups, coarse(regions)...)
+	if len(used) == 0 {
+		used = regions[:1]
+	}
+	groups := coarse(used)
 	groups = mergeRandomly(groups)
 	groups = mergeBest(groups)
 
@@ -21,9 +27,12 @@ func cluster(regions []*histogram, cacheBits int) ([]*histogram, []uint32) {
 	for i, h := range regions {
 		best := float32(maxCost)
 		if i > 0 { // likely the same as its neighbor
-			g := groups[index[i-1]]
-			best = h.mergedCost(g, maxCost) - g.cost
 			index[i] = index[i-1]
+			if h.empty() {
+				continue
+			}
+			g := groups[index[i]]
+			best = h.mergedCost(g, maxCost) - g.cost
 		}
 		for k, g := range groups {
 			if c := h.mergedCost(g, best+g.cost) - g.cost; c < best {
@@ -34,19 +43,19 @@ func cluster(regions []*histogram, cacheBits int) ([]*histogram, []uint32) {
 		merged[index[i]].merge(h)
 	}
 	// Drop groups that lost all their regions.
-	used := make([]int, len(groups))
+	members := make([]int, len(groups))
 	for _, k := range index {
-		used[k]++
+		members[k]++
 	}
 	kept := merged[:0]
-	for k, n := range used {
+	for k, n := range members {
 		if n > 0 {
-			used[k] = len(kept)
+			members[k] = len(kept)
 			kept = append(kept, merged[k])
 		}
 	}
 	for i, k := range index {
-		index[i] = uint32(used[k])
+		index[i] = uint32(members[k])
 	}
 	return kept, index
 }

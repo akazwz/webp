@@ -8,7 +8,7 @@ import (
 	"errors"
 	"math/bits"
 
-	"webp/internal/dsp"
+	"github.com/akazwz/webp/internal/dsp"
 )
 
 // MaxDimension is the largest width or height a VP8 frame can have.

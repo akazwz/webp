@@ -7,8 +7,8 @@ import (
 	"math"
 	"sync"
 
-	"webp/internal/dsp"
-	"webp/internal/vp8"
+	"github.com/akazwz/webp/internal/dsp"
+	"github.com/akazwz/webp/internal/vp8"
 )
 
 // rowReader returns a function that stores row y of m as non-premultiplied

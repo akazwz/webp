@@ -9,7 +9,7 @@ import (
 	"os"
 	"time"
 
-	"webp"
+	"github.com/akazwz/webp"
 )
 
 func ExampleEncode() {

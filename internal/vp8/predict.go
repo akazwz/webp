@@ -3,7 +3,7 @@ package vp8
 import (
 	"encoding/binary"
 
-	"webp/internal/dsp"
+	"github.com/akazwz/webp/internal/dsp"
 )
 
 const stride = dsp.Stride

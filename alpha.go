@@ -1,6 +1,6 @@
 package webp
 
-import "webp/internal/vp8l"
+import "github.com/akazwz/webp/internal/vp8l"
 
 // Filters of the alpha plane, which predict a sample from its neighbors.
 const (

@@ -12,8 +12,8 @@ import (
 	"strconv"
 	"time"
 
-	"webp"
-	"webp/internal/testimage"
+	"github.com/akazwz/webp"
+	"github.com/akazwz/webp/internal/testimage"
 )
 
 // compareAnimation converts a GIF. The time of gif2webp includes starting up

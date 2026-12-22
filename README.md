@@ -9,6 +9,10 @@ A WebP encoder and decoder in pure Go: no cgo, no assembly, no dependencies.
 
 ## Usage
 
+```sh
+go get github.com/akazwz/webp
+```
+
 ```go
 err := webp.Encode(w, img, nil)                           // lossy, quality 75
 err = webp.Encode(w, img, &webp.Options{Quality: 90})

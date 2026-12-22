@@ -1,6 +1,6 @@
 package vp8
 
-import "webp/internal/dsp"
+import "github.com/akazwz/webp/internal/dsp"
 
 var zigzag = [16]uint8{0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15}
 

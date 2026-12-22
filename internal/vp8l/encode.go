@@ -158,7 +158,12 @@ func (e *encoder) plans(colors []uint32) []plan {
 		// Photos and images with few colors are clear cases.
 		if first.colors == nil && first.cost < 4*float32(n) && other.cost < 2*first.cost {
 			s := e.sample()
-			if len(s.encode(other.plan)) < len(s.encode(first.plan)) {
+			size := func(p plan) int {
+				p.tileBits++
+				p.regionBits = min(p.regionBits+2, 9)
+				return len(s.encode(p))
+			}
+			if size(other.plan) < size(first.plan) {
 				first = other
 			}
 		}

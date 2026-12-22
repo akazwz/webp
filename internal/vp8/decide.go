@@ -3,7 +3,7 @@ package vp8
 import (
 	"math/bits"
 
-	"webp/internal/dsp"
+	"github.com/akazwz/webp/internal/dsp"
 )
 
 // modeScore is the outcome of coding a macroblock in some way.

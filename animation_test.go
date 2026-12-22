@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"webp/internal/testimage"
+	"github.com/akazwz/webp/internal/testimage"
 )
 
 func newAnimation(images []*image.NRGBA) *Animation {

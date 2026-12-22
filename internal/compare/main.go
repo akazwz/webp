@@ -28,8 +28,8 @@ import (
 	"strings"
 	"time"
 
-	"webp"
-	"webp/internal/testimage"
+	"github.com/akazwz/webp"
+	"github.com/akazwz/webp/internal/testimage"
 )
 
 // A setting pairs our options with the closest ones of cwebp.

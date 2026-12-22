@@ -4,7 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 
-	"webp/internal/dsp"
+	"github.com/akazwz/webp/internal/dsp"
 )
 
 var (
