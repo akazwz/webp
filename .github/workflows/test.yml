@@ -26,8 +26,8 @@ jobs:
         include:
           - { os: ubuntu-26.04, task: lint }
           - { os: ubuntu-26.04, task: "test:386" }
-          - { os: ubuntu-26.04, task: stress }
-          - { os: ubuntu-26.04-arm, task: stress }
+          - { os: ubuntu-26.04, task: "stress -- -cases 20" }
+          - { os: ubuntu-26.04-arm, task: "stress -- -cases 20" }
           - { os: ubuntu-26.04, task: fuzz }
           - { os: ubuntu-26.04-arm, task: fuzz }
           - { os: windows-2025, task: test }

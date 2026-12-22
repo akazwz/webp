@@ -79,6 +79,41 @@ func TestCodeLengths(t *testing.T) {
 	}
 }
 
+// TestSymbolOutsideAlphabet checks that such symbols of a simple code are
+// ignored if another one is left. Only distances have fewer than 256 symbols.
+func TestSymbolOutsideAlphabet(t *testing.T) {
+	for _, c := range []struct {
+		symbols []uint32
+		ok      bool
+	}{
+		{[]uint32{3}, true},
+		{[]uint32{40}, false},
+		{[]uint32{39, 40}, true},
+		{[]uint32{255, 0}, true},
+		{[]uint32{40, 255}, false},
+	} {
+		var w bitWriter
+		w.put(0x2f, 8)
+		w.put(0, 14+14+1+3) // one pixel
+		w.put(0, 3)         // no transform, no cache, a single group
+		for _, symbols := range [][]uint32{{1}, {2}, {3}, {255}, c.symbols} {
+			w.put(1, 1)
+			w.put(uint32(len(symbols)-1), 1)
+			w.put(1, 1)
+			for _, s := range symbols {
+				w.put(s, 8)
+			}
+		}
+		w.put(0, 32)
+		pix, _, err := decode(w.finish())
+		if (err == nil) != c.ok {
+			t.Errorf("%v: %v", c.symbols, err)
+		} else if c.ok && pix[0] != 0xff020103 {
+			t.Errorf("%v: pixel %#x", c.symbols, pix[0])
+		}
+	}
+}
+
 func decode(data []byte) (pix []uint32, c Config, err error) {
 	if c, err = DecodeConfig(data); err == nil {
 		err = Decode(data, func(rows []uint32) { pix = append(pix, rows...) })

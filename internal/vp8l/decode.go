@@ -466,17 +466,15 @@ func (d *decoder) readCode(t *codeTable, lengths []uint8) error {
 	clear(lengths)
 	if r.read(1) != 0 { // one or two symbols
 		two := r.read(1) != 0
-		s := r.read(1 + 7*r.read(1))
-		if s >= len(lengths) {
-			return errFormat
-		}
-		lengths[s] = 1
-		if two {
-			s = r.read(8)
-			if s >= len(lengths) {
-				return errFormat
-			}
+		// Symbols outside the alphabet are ignored, as libwebp does. It is an
+		// error only if none is left.
+		if s := r.read(1 + 7*r.read(1)); s < len(lengths) {
 			lengths[s] = 1
+		}
+		if two {
+			if s := r.read(8); s < len(lengths) {
+				lengths[s] = 1
+			}
 		}
 		return d.build(t, lengths)
 	}
