@@ -5,13 +5,18 @@ go = ["1.28rc1", "1.27.5"]
 # cwebp and dwebp, the reference for the tests and for `mise run compare`.
 "conda:libwebp" = "1.6.0"
 cmake = "4.5.2"
+# Check the workflows.
+arbitre = "3.1.0"
+shellcheck = "0.12.0"
 
 [tasks.lint]
-description = "Check formatting and vet for all targets"
+description = "Check formatting, vet for all targets and check the workflows"
 run = [
   'test -z "$(gofmt -l *.go internal | tee /dev/stderr)"',
   "go vet ./...",
   "GOARCH=amd64 go vet ./...",
+  "GOOS=linux GOARCH=386 go vet ./...",
+  "arbitre",
 ]
 
 [tasks.reference]
@@ -47,6 +52,10 @@ run = "GOTOOLCHAIN=local mise exec go@1.27.5 -- go test ./..."
 [tasks."test:amd64"]
 description = "Run the tests for amd64 (needs Rosetta on a Mac with Apple silicon)"
 run = "GOARCH=amd64 go test ./..."
+
+[tasks."test:386"]
+description = "Run the tests for a 32-bit processor (needs Linux on amd64)"
+run = "GOARCH=386 go test ./..."
 
 [tasks."test:race"]
 description = "Run the public API tests with the race detector"

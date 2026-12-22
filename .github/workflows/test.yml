@@ -4,25 +4,59 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 3 * * 1" # new random images every week, and new runner images
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
+    name: ${{ matrix.task }} (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-        task: [lint, test, "test:scalar", "test:race"]
-        exclude:
-          - {os: ubuntu-24.04-arm, task: lint}
+        os: [ubuntu-26.04, ubuntu-26.04-arm, macos-26]
+        task: [test, "test:scalar", "test:race"]
+        include:
+          - { os: ubuntu-26.04, task: lint }
+          - { os: ubuntu-26.04, task: "test:386" }
+          - { os: ubuntu-26.04, task: stress }
+          - { os: ubuntu-26.04-arm, task: stress }
+          - { os: ubuntu-26.04, task: fuzz }
+          - { os: ubuntu-26.04-arm, task: fuzz }
+          - { os: windows-2025, task: test }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    env:
+      # Linting and fuzzing do not compare with libwebp. Building it needs a
+      # POSIX shell, so on Windows the tests that do are skipped.
+      REFERENCE: ${{ matrix.task != 'lint' && matrix.task != 'fuzz' && !startsWith(matrix.os, 'windows') }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v5.6.2
+
       # The decoders of libwebp and its test files, which the tests compare with.
+      - uses: actions/cache@v6.1.0
+        id: reference
+        if: env.REFERENCE == 'true'
+        with:
+          path: .cache
+          key: reference-${{ matrix.os }}-${{ hashFiles('mise.toml') }}
       - run: mise run reference
-        if: matrix.task != 'lint'
+        if: env.REFERENCE == 'true' && steps.reference.outputs.cache-hit != 'true'
+
       - run: mise run ${{ matrix.task }}
+
+      - uses: actions/upload-artifact@v7.0.2
+        if: failure() && matrix.task == 'fuzz'
+        with:
+          name: fuzz-${{ matrix.os }}
+          path: testdata/fuzz
