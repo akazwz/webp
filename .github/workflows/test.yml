@@ -13,7 +13,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -36,6 +36,7 @@ jobs:
     env:
       # Linting and fuzzing do not compare with libwebp. Building it needs a
       # POSIX shell, so on Windows the tests that do are skipped.
+      # Elsewhere they fail if something of libwebp is missing.
       REFERENCE: ${{ matrix.task != 'lint' && matrix.task != 'fuzz' && !startsWith(matrix.os, 'windows') }}
     steps:
       - uses: actions/checkout@v7.0.1

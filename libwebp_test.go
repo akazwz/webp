@@ -13,6 +13,16 @@ import (
 	"github.com/akazwz/webp/internal/testimage"
 )
 
+// skipReference skips a test for lack of something of libwebp, or fails it if
+// REFERENCE is true, as it is where nobody would notice that tests are skipped.
+func skipReference(t testing.TB, reason string) {
+	t.Helper()
+	if os.Getenv("REFERENCE") == "true" {
+		t.Fatal(reason)
+	}
+	t.Skip(reason)
+}
+
 // TestAgainstLibwebp checks that dwebp decodes what Encode writes, and that
 // both decoders agree on every sample. Lossy samples are compared before the
 // conversion to full range.
@@ -20,7 +30,7 @@ func TestAgainstLibwebp(t *testing.T) {
 	t.Parallel()
 	dwebp, err := exec.LookPath("dwebp")
 	if err != nil {
-		t.Skip("dwebp is not installed")
+		skipReference(t, "dwebp is not installed")
 	}
 	samples, err := filepath.Glob("testdata/*.webp")
 	if err != nil || len(samples) == 0 {
@@ -65,7 +75,7 @@ func TestAnimationAgainstLibwebp(t *testing.T) {
 	t.Parallel()
 	for _, tool := range []string{"webpmux", "dwebp"} {
 		if _, err := exec.LookPath(tool); err != nil {
-			t.Skip(tool, "is not installed")
+			skipReference(t, tool+" is not installed")
 		}
 	}
 	for name, a := range testAnimations() {

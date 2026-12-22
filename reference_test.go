@@ -40,7 +40,7 @@ func referenceTool(t testing.TB, name string) string {
 		_, err = os.Stat(path)
 	}
 	if err != nil {
-		t.Skip("libwebp is not built; run: mise run reference")
+		skipReference(t, "libwebp is not built; run: mise run reference")
 	}
 	return path
 }
@@ -48,7 +48,7 @@ func referenceTool(t testing.TB, name string) string {
 func conformanceFiles(t testing.TB) []string {
 	files, _ := filepath.Glob(conformanceDir + "/*.webp")
 	if len(files) == 0 {
-		t.Skip("no test files of libwebp; run: mise run reference")
+		skipReference(t, "no test files of libwebp; run: mise run reference")
 	}
 	return files
 }

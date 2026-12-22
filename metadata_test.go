@@ -84,7 +84,7 @@ func TestMetadataErrors(t *testing.T) {
 func TestMetadataAgainstLibwebp(t *testing.T) {
 	t.Parallel()
 	if _, err := exec.LookPath("webpmux"); err != nil {
-		t.Skip("webpmux is not installed")
+		skipReference(t, "webpmux is not installed")
 	}
 	dir := t.TempDir()
 	path := func(name string) string { return filepath.Join(dir, name) }
