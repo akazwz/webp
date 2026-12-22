@@ -6,7 +6,7 @@ A WebP encoder and decoder in pure Go: no cgo, no assembly, no dependencies.
 - Animations: `EncodeAll` stores only what changes between images
 - ICC profiles, EXIF and XMP metadata
 - Decoding of all images; importing the package registers it with `image.Decode`
-- SIMD on arm64 and amd64 (AVX2) when built with Go 1.28 or later. Go 1.27 and other architectures run scalar code with the same results. On an Apple M-series processor, that makes lossy encoding two to four times slower and lossy decoding two times; lossless images take about as long.
+- SIMD on arm64 and amd64 (AVX2) when built with Go 1.28 or later. Go 1.27 and other architectures run scalar code with the same results.
 
 ## Usage
 
@@ -31,6 +31,19 @@ err = webp.EncodeAll(w, &webp.Animation{Images: images, Delay: delays}, nil)
 `Options.Compression` trades speed for size: `BestSpeed`, `DefaultCompression` or `BestCompression`.
 
 `Decode` returns `*image.YCbCr` for lossy images, `*image.NYCbCrA` if they have transparency, and `*image.NRGBA` for lossless ones. For animations it returns the first image. The example of `EncodeAll` shows how to convert a GIF.
+
+## Performance
+
+Time and size relative to libwebp (commit 37320dd, with SIMD), in total for 23 photos, screenshots and icons, on one core of a Xeon Platinum 8259CL:
+
+| | Encoding time | Size | Decoding time |
+|---|---|---|---|
+| Lossy | 1.08 | +0.5% | 1.39 |
+| Lossy, `BestSpeed` | 0.99 | −0.5% | |
+| Lossless | 0.67 | −1.7% | 1.22 |
+| Lossless, `BestSpeed` | 0.66 | +1.9% | |
+
+Single images differ: small icons and screenshots with few colors take up to four times as long to encode as with libwebp. With Go 1.27, and thus without SIMD, lossy images take 2.7 times as long to encode and twice as long to decode as with Go 1.28. `mise run compare` measures your own images.
 
 ## Limitations
 
