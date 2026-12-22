@@ -263,7 +263,7 @@ func (w *predictWorker) predictTile(i int) {
 		for _, k := range channels {
 			cost += total[k].combinedEntropy(&counts[k]) - smallBonus(&counts[k], 1)
 		}
-		m := uint32(black | mode<<8)
+		m := black | uint32(mode)<<8
 		if i >= perRow && tileModes[i-perRow] == m {
 			cost -= 15
 		}
@@ -278,7 +278,7 @@ func (w *predictWorker) predictTile(i int) {
 			}
 		}
 	}
-	tileModes[i] = uint32(black | bestMode<<8)
+	tileModes[i] = black | uint32(bestMode)<<8
 	for _, k := range channels {
 		total[k].add(&bestCounts[k])
 		for v, n := range &bestCounts[k] {
