@@ -146,24 +146,59 @@ func (e *encoder) plans(colors []uint32) []plan {
 		}
 		return 0
 	})
-	best := []plan{candidates[0].plan}
-	if e.effort == EffortBest {
-		best = append(best, candidates[1].plan)
-		for _, p := range best[:2] {
-			if p.predict {
-				p.tileBits = max(tileBits-1, 2)
-				best = append(best, p)
+	// The estimate ignores repetitions, so it does not tell well whether to
+	// predict pixels or to rely on finding them again.
+	first := candidates[0]
+	k := slices.IndexFunc(candidates, func(c candidate) bool { return c.predict != first.predict })
+	other := candidates[k]
+	switch e.effort {
+	case EffortFast:
+		return []plan{first.plan}
+	case EffortDefault:
+		// Photos and images with few colors are clear cases.
+		if first.colors == nil && first.cost < 4*float32(n) && other.cost < 2*first.cost {
+			s := e.sample()
+			if len(s.encode(other.plan)) < len(s.encode(first.plan)) {
+				first = other
 			}
 		}
-		if colors != nil {
-			if candidates[0].colors == nil && candidates[1].colors == nil {
-				best = append(best, indexed)
-			}
-			indexed.predict, indexed.tileBits = true, max(tileBits-1, 2)
-			best = append(best, indexed)
+		return []plan{first.plan}
+	}
+	best := []plan{first.plan, other.plan}
+	if k > 1 {
+		best = append(best, candidates[1].plan)
+	}
+	for _, p := range best {
+		if p.predict {
+			p.tileBits = max(tileBits-1, 2)
+			best = append(best, p)
 		}
 	}
+	if colors != nil {
+		if !slices.ContainsFunc(best, func(p plan) bool { return p.colors != nil }) {
+			best = append(best, indexed)
+		}
+		indexed.predict, indexed.tileBits = true, max(tileBits-1, 2)
+		best = append(best, indexed)
+	}
 	return best
+}
+
+// sample returns an encoder that quickly tells how plans compare. For large
+// images, it takes only every fourth band of rows.
+func (e *encoder) sample() *encoder {
+	const band = 32
+	s := *e
+	s.effort = EffortFast
+	if len(e.pix) < 1<<18 || e.height < 8*band {
+		return &s
+	}
+	s.pix, s.height = nil, 0
+	for y := band; y+band <= e.height; y += 4 * band {
+		s.pix = append(s.pix, e.pix[y*e.width:(y+band)*e.width]...)
+		s.height += band
+	}
+	return &s
 }
 
 func (e *encoder) encode(p plan) []byte {

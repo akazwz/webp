@@ -3,6 +3,8 @@ package vp8l
 import (
 	"encoding/binary"
 	"errors"
+
+	"webp/internal/dsp"
 )
 
 var (
@@ -36,9 +38,7 @@ func Decode(data []byte) ([]uint32, Config, error) {
 	}
 	pix, err := DecodeRaw(data[headerSize:], c.Width, c.Height)
 	if err == nil && !c.Alpha {
-		for i := range pix {
-			pix[i] |= black
-		}
+		dsp.MakeOpaque(pix)
 	}
 	return pix, c, err
 }
@@ -185,7 +185,8 @@ func (d *decoder) pixels(pix []uint32, width, cacheBits, regionBits int, regions
 	if cacheBits > 0 {
 		cache = make([]uint32, 1<<cacheBits)
 	}
-	cached := 0 // pixels before this one are in the cache
+	cached := 0       // pixels before this one are in the cache
+	last := uint32(0) // the latest of them; the cache starts out with zeros
 	g := groups[0]
 	regionMask := -1 // never matches a column
 	if regions != nil {
@@ -223,7 +224,10 @@ func (d *decoder) pixels(pix []uint32, width, cacheBits, regionBits int, regions
 		}
 		if s >= numLiterals+numLengthCodes {
 			for ; cached < i; cached++ {
-				cache[cacheIndex(pix[cached], cacheBits)&uint32(len(cache)-1)] = pix[cached]
+				if p := pix[cached]; p != last {
+					last = p
+					cache[cacheIndex(p, cacheBits)&uint32(len(cache)-1)] = p
+				}
 			}
 			pix[i] = cache[s-numLiterals-numLengthCodes]
 			i++
@@ -247,9 +251,10 @@ func (d *decoder) pixels(pix []uint32, width, cacheBits, regionBits int, regions
 		if dist >= n {
 			copy(pix[i:i+n], pix[i-dist:])
 		} else {
-			src, dst := pix[i-dist:i-dist+n], pix[i:i+n]
-			for k, p := range src {
-				dst[k] = p
+			// The copy repeats itself, so what is done can serve as the source.
+			dst := pix[i-dist : i+n]
+			for k := dist; k < len(dst); k *= 2 {
+				copy(dst[k:], dst[:k])
 			}
 		}
 		i += n
@@ -484,6 +489,10 @@ func undoPredictor(pix []uint32, width, bits int, modes []uint32) {
 func undoPredictorRun(row, top []uint32, mode int) {
 	n := len(row)
 	top = top[:n+1]
+	if done := dsp.AddPrediction(row[1:], top[1:], top, top[2:], mode); done > 0 {
+		row, top = row[done:], top[done:]
+		n -= done
+	}
 	left := row[0]
 	switch mode {
 	case 1:
@@ -561,7 +570,12 @@ func undoCrossColor(pix []uint32, width, bits int, multipliers []uint32) {
 		for x := 0; x < width; {
 			end := min(x+1<<bits, width)
 			m := ms[x>>bits]
+			if m&^black == 0 {
+				x = end
+				continue
+			}
 			greenToRed, greenToBlue, redToBlue := int8(m), int8(m>>8), int8(m>>16)
+			x += dsp.AddScaled(row[x:end], greenToRed, greenToBlue, redToBlue)
 			for i, p := range row[x:end] {
 				green := uint8(p >> 8)
 				red := uint8(int32(p>>16) + colorDelta(greenToRed, green))

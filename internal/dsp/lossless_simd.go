@@ -81,3 +81,70 @@ func subtractScaledSIMD(out, v, a, b []int16, ma, mb int8) {
 		archsimd.LoadInt16x8Array((*[8]int16)(v[i:])).Sub(x).Sub(y).StoreArray((*[8]int16)(out[i:]))
 	}
 }
+
+func addPredictionSIMD(pix, top, topLeft, topRight []uint32, mode int) int {
+	n := len(pix) &^ 3
+	top, topLeft, topRight = top[:n], topLeft[:n], topRight[:n]
+	one := archsimd.BroadcastUint8x16(1)
+	for i := 0; i+4 <= n; i += 4 {
+		var p u8x16
+		switch mode {
+		case 2:
+			p = loadPixels(top[i:])
+		case 3:
+			p = loadPixels(topRight[i:])
+		case 4:
+			p = loadPixels(topLeft[i:])
+		case 8:
+			p = averageDown(loadPixels(topLeft[i:]), loadPixels(top[i:]), one)
+		case 9:
+			p = averageDown(loadPixels(top[i:]), loadPixels(topRight[i:]), one)
+		}
+		loadPixels(pix[i:]).Add(p).ReshapeToUint32s().StoreArray((*[4]uint32)(pix[i:]))
+	}
+	return n
+}
+
+func addScaledSIMD(pix []uint32, greenToRed, greenToBlue, redToBlue int8) int {
+	// Each pixel is two elements, green and blue below alpha and red. The
+	// products of signed bytes fit 16 bits.
+	fromGreen := archsimd.BroadcastUint32x4(uint32(uint16(greenToRed))<<16 | uint32(uint16(greenToBlue))).ReshapeToUint16s().BitsToInt16()
+	fromRed := archsimd.BroadcastUint32x4(uint32(uint16(redToBlue))).ReshapeToUint16s().BitsToInt16()
+	high := archsimd.BroadcastUint32x4(0xff00)
+	odd := archsimd.BroadcastUint16x8(255)
+	predict := func(color archsimd.Uint32x4, k i16x8) u8x16 {
+		c := color.ReshapeToUint16s().BitsToInt16().ShiftAllRight(8)
+		return c.Mul(k).ShiftAllRight(5).ToBits().And(odd).ReshapeToUint8s()
+	}
+	n := len(pix) &^ 3
+	for i := 0; i+4 <= n; i += 4 {
+		q := (*[4]uint32)(pix[i:])
+		v := archsimd.LoadUint32x4Array(q)
+		green := v.And(high)
+		w := v.ReshapeToUint8s().Add(predict(green.Or(green.ShiftAllLeft(16)), fromGreen))
+		red := w.ReshapeToUint32s().ShiftAllRight(8).And(high)
+		w.Add(predict(red, fromRed)).ReshapeToUint32s().StoreArray(q)
+	}
+	return n
+}
+
+var swapRedBlue = [16]uint8{2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15}
+
+func storeRGBASIMD(dst []byte, pix []uint32) int {
+	idx := archsimd.LoadUint8x16Array(&swapRedBlue)
+	n := len(pix) &^ 3
+	for i := 0; i+4 <= n; i += 4 {
+		lookup(loadPixels(pix[i:]), idx).StoreArray((*[16]byte)(dst[4*i:]))
+	}
+	return n
+}
+
+func makeOpaqueSIMD(pix []uint32) int {
+	alpha := archsimd.BroadcastUint32x4(0xff000000)
+	n := len(pix) &^ 3
+	for i := 0; i+4 <= n; i += 4 {
+		q := (*[4]uint32)(pix[i:])
+		archsimd.LoadUint32x4Array(q).Or(alpha).StoreArray(q)
+	}
+	return n
+}

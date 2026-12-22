@@ -8,7 +8,7 @@ go = ["1.28rc1", "1.27.5"]
 [tasks.lint]
 description = "Check formatting and vet for all targets"
 run = [
-  'test -z "$(gofmt -l . | tee /dev/stderr)"',
+  'test -z "$(gofmt -l *.go internal | tee /dev/stderr)"',
   "go vet ./...",
   "GOARCH=amd64 go vet ./...",
 ]

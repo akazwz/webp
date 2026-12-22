@@ -110,8 +110,19 @@ func codeCost(a, b []uint32) float32 {
 		}
 	} else {
 		b = b[:len(a)]
-		for i, v := range a {
-			add(v + b[i])
+		i := 0
+		for ; i+4 <= len(a); i += 4 {
+			v, w := (*[4]uint32)(a[i:]), (*[4]uint32)(b[i:])
+			if !previous && v[0]|v[1]|v[2]|v[3]|w[0]|w[1]|w[2]|w[3] == 0 {
+				continue // most counts are zero
+			}
+			add(v[0] + w[0])
+			add(v[1] + w[1])
+			add(v[2] + w[2])
+			add(v[3] + w[3])
+		}
+		for ; i < len(a); i++ {
+			add(a[i] + b[i])
 		}
 	}
 	switch used {

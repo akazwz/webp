@@ -5,7 +5,7 @@ A WebP encoder and decoder in pure Go: no cgo, no assembly, no dependencies.
 - Lossy and lossless encoding, with or without transparency
 - Animations: `EncodeAll` stores only what changes between images
 - Decoding of all images; importing the package registers it with `image.Decode`
-- SIMD on arm64 and amd64 (AVX2) when built with Go 1.28 or later. Go 1.27 and other architectures run scalar code with the same results.
+- SIMD on arm64 and amd64 (AVX2) when built with Go 1.28 or later. Go 1.27 and other architectures run scalar code with the same results. On an Apple M-series processor, that makes lossy encoding two to four times slower and lossy decoding two times; lossless images take about as long.
 
 ## Usage
 

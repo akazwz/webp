@@ -179,8 +179,10 @@ func newPicture(m image.Image) (*vp8.Picture, []byte) {
 	return p, alpha
 }
 
-// hideTransparent makes areas flat that are fully transparent, as their colors
-// do not matter. Each takes over the colors of the area to its left.
+// hideTransparent changes the colors of fully transparent pixels, which do not
+// matter, to make them cheap. Areas without visible pixels become flat, with the
+// colors of the area to their left. In others, luma takes on the average of the
+// visible pixels. Chroma has only visible colors there already.
 func hideTransparent(p *vp8.Picture, alpha []byte) {
 	const size = 8 // of a luma area, half of that for chroma
 	stride := p.Stride()
@@ -198,14 +200,29 @@ func hideTransparent(p *vp8.Picture, alpha []byte) {
 		var c [3]byte
 		for x := 0; x < p.Width; x += size {
 			w := min(size, p.Width-x)
-			visible := byte(0)
+			sum, visible := 0, 0
 			for i := range h {
-				for _, a := range alpha[(y+i)*p.Width+x:][:w] {
-					visible |= a
+				luma := p.Y[(y+i)*stride+x:][:w]
+				for k, a := range alpha[(y+i)*p.Width+x:][:w] {
+					if a != 0 {
+						sum += int(luma[k])
+						visible++
+					}
 				}
 			}
 			if visible != 0 {
 				hidden = false
+				if visible < w*h {
+					mean := byte((sum + visible/2) / visible)
+					for i := range h {
+						luma := p.Y[(y+i)*stride+x:][:w]
+						for k, a := range alpha[(y+i)*p.Width+x:][:w] {
+							if a == 0 {
+								luma[k] = mean
+							}
+						}
+					}
+				}
 				continue
 			}
 			py, pu, pv := p.Y[y*stride+x:], p.U[y/2*(stride/2)+x/2:], p.V[y/2*(stride/2)+x/2:]

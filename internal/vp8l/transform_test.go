@@ -32,3 +32,38 @@ func TestPredictRow(t *testing.T) {
 		}
 	}
 }
+
+// TestUndoTransforms compares rows with single pixels likewise.
+func TestUndoTransforms(t *testing.T) {
+	r := rand.New(rand.NewPCG(3, 4))
+	const n = 19
+	for range 5000 {
+		var top [n + 2]uint32
+		var row [n + 1]uint32
+		for i := range top {
+			top[i] = r.Uint32()
+		}
+		for i := range row {
+			row[i] = r.Uint32()
+		}
+		for mode := range 14 {
+			got, want := row, row
+			undoPredictorRun(got[:], top[:], mode)
+			for i := range n {
+				undoPredictorRun(want[i:i+2], top[i:i+3], mode)
+			}
+			if got != want {
+				t.Fatalf("mode %d: got %08x, want %08x", mode, got, want)
+			}
+		}
+		m := []uint32{r.Uint32()}
+		got, want := row, row
+		undoCrossColor(got[:], len(got), 5, m)
+		for i := range want {
+			undoCrossColor(want[i:i+1], 1, 5, m)
+		}
+		if got != want {
+			t.Fatalf("multipliers %08x: got %08x, want %08x", m, got, want)
+		}
+	}
+}

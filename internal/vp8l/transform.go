@@ -232,6 +232,17 @@ func uniform(pix []uint32, width, x0, y0, x1, y1 int) bool {
 	return true
 }
 
+func allEqual(pix []uint32, color uint32, width, x0, y0, x1, y1 int) bool {
+	for y := y0; y < y1; y++ {
+		for _, p := range pix[y*width+x0 : y*width+x1] {
+			if p != color {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // decorrelate replaces red and blue in pix by their difference from what the
 // other channels suggest, and returns the image of multipliers.
 func decorrelate(pix []uint32, width, height, bits, steps int) []uint32 {
@@ -255,6 +266,16 @@ func decorrelate(pix []uint32, width, height, bits, steps int) []uint32 {
 	for i := range multipliers {
 		x0, y0 := i%perRow<<bits, i/perRow<<bits
 		x1, y1 := min(x0+size, width), min(y0+size, height)
+		if color := pix[y0*width+x0]; allEqual(pix, color, width, x0, y0, x1, y1) {
+			// There is nothing to gain.
+			multipliers[i] = black
+			var reds, blues [256]uint32
+			reds[color>>16&255] = uint32((x1 - x0) * (y1 - y0))
+			blues[color&255] = reds[color>>16&255]
+			totalRed.add(&reds)
+			totalBlue.add(&blues)
+			continue
+		}
 		n := 0
 		for y := y0; y < y1; y++ {
 			for _, p := range pix[y*width+x0 : y*width+x1] {

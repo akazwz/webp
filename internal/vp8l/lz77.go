@@ -21,6 +21,7 @@ const (
 	maxHashBits = 18
 	maxDistance = 1<<20 - 120
 	niceLength  = 256 // stop searching after a match this long
+	longMatch   = 64
 )
 
 func matchLength(a, b []uint32) int {
@@ -327,7 +328,7 @@ var longestOf = func() (t [numLengthCodes]int32) {
 //
 // All lengths with the same symbol cost the same, and whatever can be coded
 // from some position can be coded at no greater cost from a later one. So only
-// the longest match per symbol needs to be considered.
+// the longest match per symbol needs to be considered, except for long matches.
 func optimalTokens(pix []uint32, width int, m *matches, model *costModel, hits []bool, cacheBits int) []token {
 	n := len(pix)
 	costs := make([]float32, n+1)
@@ -336,6 +337,7 @@ func optimalTokens(pix []uint32, width int, m *matches, model *costModel, hits [
 		costs[i] = math.MaxFloat32
 	}
 	lastDist, lastCode, lastCost := int32(0), uint32(0), float32(0)
+	covered := 0 // the end of the last long match
 	for i, p := range pix {
 		cost := costs[i]
 		t := token{0, p}
@@ -358,8 +360,29 @@ func optimalTokens(pix []uint32, width int, m *matches, model *costModel, hits [
 			lastCode = uint32(distanceToCode(int(d), width))
 			s, _, _ := prefixCode(int(lastCode))
 			lastCost = model.dist[s]
+		} else if i < covered && steps[i].n > 0 && steps[i].v == lastCode {
+			continue // the best way here is a match that goes on
 		}
 		cost += lastCost
+		if length >= longMatch && i >= covered {
+			// Matches of all lengths from here on spare looking at each pixel
+			// inside. That matters in flat areas.
+			covered = i + int(length)
+			from := i + 1
+			for s, l := range longestOf {
+				to := i + int(min(l, length))
+				c := cost + model.length[s]
+				for e := from; e <= to; e++ {
+					if c < costs[e] {
+						costs[e], steps[e] = c, token{int32(e - i), lastCode}
+					}
+				}
+				if from = to + 1; l >= length {
+					break
+				}
+			}
+			continue
+		}
 		for s, l := range longestOf {
 			l = min(l, length)
 			if c := cost + model.length[s]; c < costs[i+int(l)] {

@@ -15,6 +15,7 @@ import (
 	"image/color"
 	"io"
 
+	"webp/internal/dsp"
 	"webp/internal/vp8"
 	"webp/internal/vp8l"
 )
@@ -288,9 +289,7 @@ func (f *frame) decodeLossless() (*image.NRGBA, error) {
 		return nil, FormatError(err.Error())
 	}
 	m := image.NewNRGBA(image.Rect(0, 0, c.Width, c.Height))
-	for i, p := range pix {
-		binary.BigEndian.PutUint32(m.Pix[4*i:], p<<8|p>>24)
-	}
+	dsp.StoreRGBA(m.Pix, pix)
 	return m, nil
 }
 
