@@ -28,6 +28,20 @@ func mulAdd2(a, ka, b, kb archsimd.Int16x8) (lo, hi archsimd.Int32x4) {
 	return
 }
 
+var rotation = struct{ cos, sin [8]int16 }{
+	cos: [8]int16{20091, 20091, 20091, 20091, 20091, 20091, 20091, 20091},
+	sin: [8]int16{-30068, -30068, -30068, -30068, -30068, -30068, -30068, -30068},
+}
+
+// rotate returns a*sin - b*cos and a*cos + b*sin, where cos is 1 + 20091/65536
+// and sin is 35468/65536. Each product is rounded down.
+func rotate(a, b archsimd.Int16x8) (c, d archsimd.Int16x8) {
+	cos, sin := archsimd.LoadInt16x8Array(&rotation.cos), archsimd.LoadInt16x8Array(&rotation.sin)
+	c = mulHigh(a, sin).Add(a).Sub(mulHigh(b, cos).Add(b))
+	d = mulHigh(a, cos).Add(a).Add(mulHigh(b, sin).Add(b))
+	return
+}
+
 // mulHigh returns the high halves of the signed products.
 func mulHigh(a, k archsimd.Int16x8) archsimd.Int16x8 {
 	return high16(a.MulWiden(k).ToBits(), a.HiToLo().MulWiden(k.HiToLo()).ToBits()).BitsToInt16()

@@ -104,6 +104,7 @@ type encoder struct {
 
 	probs   coeffProbs
 	costs   costTables
+	byPos   [4][16]*[3]levelCosts // costs for each position
 	tokens  tokenBuffer
 	numSkip int
 
@@ -130,8 +131,10 @@ type encoder struct {
 	src    [workLen]byte
 	src4   [4 * stride]byte // the current 4x4 block, four times
 	pred   [predLen]byte
-	rec4   [8 * stride]byte // reconstructions of the 4x4 modes
-	out    *[workLen]byte   // best reconstruction
+	rec4   [8 * stride]byte // reconstructions of the 4x4 modes, then predictions
+	coeffs [4]block         // of the 4x4 modes
+	levels [4]block
+	out    *[workLen]byte // best reconstruction
 	tmp    *[workLen]byte
 	border i4Border
 	score  *modeScore
@@ -174,7 +177,7 @@ func (e *encoder) encode() ([]byte, error) {
 
 func newEncoder(p *Picture, opts Options) *encoder {
 	w, h := p.mbW(), p.mbH()
-	return &encoder{
+	e := &encoder{
 		pic: p, opts: opts, mbW: w, mbH: h,
 		mbs:         make([]macroblock, w*h),
 		numSegments: 4,
@@ -193,6 +196,12 @@ func newEncoder(p *Picture, opts Options) *encoder {
 		score:        new(modeScore),
 		trial:        new(modeScore),
 	}
+	for typ := range e.byPos {
+		for n := range e.byPos[typ] {
+			e.byPos[typ][n] = &e.costs[typ][bands[n]]
+		}
+	}
+	return e
 }
 
 // encodeFrame chooses the modes and levels of all macroblocks and records the
@@ -251,13 +260,13 @@ func (e *encoder) load() {
 	s := 16 * e.mbW
 	o := 16 * (e.y*s + e.x)
 	for y := 0; y < 16; y++ {
-		copy(e.src[y*stride:][:16], e.pic.Y[o+y*s:])
+		*(*[16]byte)(e.src[y*stride:]) = [16]byte(e.pic.Y[o+y*s:])
 	}
 	s /= 2
 	o = 8 * (e.y*s + e.x)
 	for y := 0; y < 8; y++ {
-		copy(e.src[y*stride+offU:][:8], e.pic.U[o+y*s:])
-		copy(e.src[y*stride+offV:][:8], e.pic.V[o+y*s:])
+		*(*[8]byte)(e.src[y*stride+offU:]) = [8]byte(e.pic.U[o+y*s:])
+		*(*[8]byte)(e.src[y*stride+offV:]) = [8]byte(e.pic.V[o+y*s:])
 	}
 }
 
@@ -297,17 +306,17 @@ func (e *encoder) neighbors() (topY, topU, topV, leftY, leftU, leftV []byte) {
 	return
 }
 
-// predictLuma writes the predictions of all 16x16 modes.
-func (e *encoder) predictLuma() {
+// predictLuma writes the predictions of the first 16x16 modes.
+func (e *encoder) predictLuma(modes int) {
 	topY, _, _, leftY, _, _ := e.neighbors()
-	for mode, o := range pred16 {
+	for mode, o := range pred16[:modes] {
 		predictMode(e.pred[o:], topY, leftY, e.leftY[0], 16, mode)
 	}
 }
 
-func (e *encoder) predictChroma() {
+func (e *encoder) predictChroma(modes int) {
 	_, topU, topV, _, leftU, leftV := e.neighbors()
-	for mode, o := range predC {
+	for mode, o := range predC[:modes] {
 		predictMode(e.pred[o:], topU, leftU, e.leftU[0], 8, mode)
 		predictMode(e.pred[o+8:], topV, leftV, e.leftV[0], 8, mode)
 	}

@@ -71,6 +71,26 @@ func predictTM(b u8x16) u8x16 {
 	return joinHalves(t0.Add(l0).Sub(c).SaturateToUint8(), t1.Add(l1).Sub(c).SaturateToUint8())
 }
 
+func predictTMSIMD(dst, top, left []byte, corner byte) {
+	c := archsimd.BroadcastInt16x8(int16(corner))
+	if len(top) == 16 {
+		t0, t1 := widen(load16(top))
+		t0, t1 = t0.Sub(c), t1.Sub(c)
+		for y, l := range left {
+			v := archsimd.BroadcastInt16x8(int16(l))
+			joinHalves(t0.Add(v).SaturateToUint8(), t1.Add(v).SaturateToUint8()).StoreArray((*[16]byte)(dst[y*Stride:]))
+		}
+		return
+	}
+	var zero archsimd.Uint64x2
+	t0, _ := widen(zero.SetElem(0, binary.LittleEndian.Uint64(top)).ReshapeToUint8s())
+	t0 = t0.Sub(c)
+	for y, l := range left {
+		v := t0.Add(archsimd.BroadcastInt16x8(int16(l))).SaturateToUint8()
+		binary.LittleEndian.PutUint64(dst[y*Stride:], v.ReshapeToUint64s().Elem(0))
+	}
+}
+
 func predictDC(b *[16]byte) u8x16 {
 	sum := 4
 	for i := range 4 {

@@ -16,6 +16,7 @@ func filterColumnsSIMD(a, b []byte, stride int, e Edge)   { panic("dsp: no SIMD"
 func bins4SIMD(c *[4]Block)                               { panic("dsp: no SIMD") }
 func inverseDCTSIMD(p []byte, in *Block)                  { panic("dsp: no SIMD") }
 func predict4SIMD(dst []byte, border *[16]byte, mode int) { panic("dsp: no SIMD") }
+func predictTMSIMD(dst, top, left []byte, corner byte)    { panic("dsp: no SIMD") }
 func predictAll4SIMD(dst []byte, border *[16]byte)        { panic("dsp: no SIMD") }
 func expandSIMD(p []byte, k *expandConsts) int            { panic("dsp: no SIMD") }
 func lumaSIMD(dst, rgba []byte) int                       { panic("dsp: no SIMD") }

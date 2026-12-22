@@ -74,6 +74,16 @@ func predict4Scalar(dst []byte, b *[16]byte, s *smoother, mode int) {
 	}
 }
 
+func predictTMScalar(dst, top, left []byte, corner byte) {
+	for y, l := range left {
+		row := dst[y*Stride:][:len(top)]
+		d := int32(l) - int32(corner)
+		for x, t := range top {
+			row[x] = clip8(int32(t) + d)
+		}
+	}
+}
+
 // predictAll4Scalar writes the ten predictions, eight in the first row of blocks and
 // two below.
 func predictAll4Scalar(dst []byte, b *[16]byte) {

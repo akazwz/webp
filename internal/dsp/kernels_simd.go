@@ -97,17 +97,10 @@ var forwardConsts = struct {
 	roundV3: [4]int32{51000, 51000, 51000, 51000},
 }
 
-var inverseConsts = struct{ cos, sin [8]int16 }{
-	cos: [8]int16{20091, 20091, 20091, 20091, 20091, 20091, 20091, 20091},
-	// 35468 - 65536, so mulSin(a) = mulHigh(a, sin) + a
-	sin: [8]int16{-30068, -30068, -30068, -30068, -30068, -30068, -30068, -30068},
-}
-
 // inversePass is one dimension of the inverse transform.
-func inversePass(i0, i1, i2, i3, kCos, kSin i16x8) (_, _, _, _ i16x8) {
+func inversePass(i0, i1, i2, i3 i16x8) (_, _, _, _ i16x8) {
 	a, b := i0.Add(i2), i0.Sub(i2)
-	c := mulHigh(i1, kSin).Add(i1).Sub(mulHigh(i3, kCos).Add(i3))
-	d := mulHigh(i1, kCos).Add(i1).Add(mulHigh(i3, kSin).Add(i3))
+	c, d := rotate(i1, i3)
 	return a.Add(d), b.Add(c), b.Sub(c), a.Sub(d)
 }
 
@@ -119,10 +112,8 @@ func inverseDCTSIMD(p []byte, in *Block) {
 		return
 	}
 	// Only the low halves matter.
-	kCos := archsimd.LoadInt16x8Array(&inverseConsts.cos)
-	kSin := archsimd.LoadInt16x8Array(&inverseConsts.sin)
-	i0, i1, i2, i3 := transpose4x4(inversePass(r01, hi64(r01, r01), r23, hi64(r23, r23), kCos, kSin))
-	i0, i1, i2, i3 = inversePass(i0.Add(archsimd.BroadcastInt16x8(4)), i1, i2, i3, kCos, kSin)
+	i0, i1, i2, i3 := transpose4x4(inversePass(r01, hi64(r01, r01), r23, hi64(r23, r23)))
+	i0, i1, i2, i3 = inversePass(i0.Add(archsimd.BroadcastInt16x8(4)), i1, i2, i3)
 	i0, i1, i2, i3 = transpose4x4(i0, i1, i2, i3)
 	lo, hi := widen(load4x4(p))
 	lo = lo.Add(lo64(i0, i1).ShiftAllRight(3))
@@ -141,9 +132,6 @@ func inverseDCT4SIMD(pred []byte, in *[4]Block, dst []byte) {
 		return
 	}
 	pred, dst = pred[:groupLen], dst[:groupLen]
-	kCos := archsimd.LoadInt16x8Array(&inverseConsts.cos)
-	kSin := archsimd.LoadInt16x8Array(&inverseConsts.sin)
-
 	var a0, a1, a2, a3, r0, r1, r2, r3 i16x8
 	for h := 0; h < 4; h += 2 {
 		a0, a1, a2, a3 = r0, r1, r2, r3
@@ -155,14 +143,12 @@ func inverseDCT4SIMD(pred []byte, in *[4]Block, dst []byte) {
 		i0, i1, i2, i3 := lo64(a01, b01), hi64(a01, b01), lo64(a23, b23), hi64(a23, b23)
 
 		a, b := i0.Add(i2), i0.Sub(i2)
-		c := mulHigh(i1, kSin).Add(i1).Sub(mulHigh(i3, kCos).Add(i3))
-		d := mulHigh(i1, kCos).Add(i1).Add(mulHigh(i3, kSin).Add(i3))
+		c, d := rotate(i1, i3)
 		i0, i1, i2, i3 = transpose4x4(a.Add(d), b.Add(c), b.Sub(c), a.Sub(d))
 
 		i0 = i0.Add(archsimd.BroadcastInt16x8(4))
 		a, b = i0.Add(i2), i0.Sub(i2)
-		c = mulHigh(i1, kSin).Add(i1).Sub(mulHigh(i3, kCos).Add(i3))
-		d = mulHigh(i1, kCos).Add(i1).Add(mulHigh(i3, kSin).Add(i3))
+		c, d = rotate(i1, i3)
 		r0, r1, r2, r3 = transpose4x4(a.Add(d).ShiftAllRight(3), b.Add(c).ShiftAllRight(3),
 			b.Sub(c).ShiftAllRight(3), a.Sub(d).ShiftAllRight(3))
 	}

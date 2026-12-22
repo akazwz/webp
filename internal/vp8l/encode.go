@@ -87,26 +87,16 @@ func (e *encoder) plans(colors []uint32) []plan {
 	// Pixels equal to a neighbor are cheap with any transform.
 	var direct, directGreen, diff, diffGreen channelCounts
 	var indices [256]uint32
-	one := make([]uint32, 1)
-	count := func(c *channelCounts, p uint32) {
-		one[0] = p
-		c.add(one)
-	}
-	green := func(p uint32) uint32 {
-		one[0] = p
-		subtractGreen(one)
-		return one[0]
-	}
 	for i := e.width; i < n; i++ {
 		p := e.pix[i]
 		d := subPixels(p, e.pix[i-1])
 		if d == 0 || p == e.pix[i-e.width] {
 			continue
 		}
-		count(&direct, p)
-		count(&directGreen, green(p))
-		count(&diff, d)
-		count(&diffGreen, green(d))
+		direct.addPixel(p)
+		directGreen.addPixel(withoutGreen(p))
+		diff.addPixel(d)
+		diffGreen.addPixel(withoutGreen(d))
 		if colors != nil {
 			k, _ := slices.BinarySearch(colors, p)
 			indices[k]++

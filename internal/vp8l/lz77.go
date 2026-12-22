@@ -352,6 +352,7 @@ func optimalTokens(pix []uint32, width int, m *matches, model *costModel, hits [
 			costs[i+1], steps[i+1] = c, t
 		}
 		length := m.length[i]
+		end := i + int(length)
 		if length < 2 {
 			continue
 		}
@@ -360,34 +361,38 @@ func optimalTokens(pix []uint32, width int, m *matches, model *costModel, hits [
 			lastCode = uint32(distanceToCode(int(d), width))
 			s, _, _ := prefixCode(int(lastCode))
 			lastCost = model.dist[s]
-		} else if i < covered && steps[i].n > 0 && steps[i].v == lastCode {
-			continue // the best way here is a match that goes on
 		}
 		cost += lastCost
-		if length >= longMatch && i >= covered {
+		if end <= covered {
+			// Inside a long match, try this one only if it gets to its end at
+			// a lower cost.
+			if s, _, _ := prefixCode(int(length)); cost+model.length[s] >= costs[end] {
+				continue
+			}
+		} else if length >= longMatch {
+			from := max(i, covered) + 1
+			s, _, _ := prefixCode(from - i)
 			// Matches of all lengths from here on spare looking at each pixel
 			// inside. That matters in flat areas.
-			covered = i + int(length)
-			from := i + 1
-			for s, l := range longestOf {
-				to := i + int(min(l, length))
+			covered = end
+			for ; from <= end; s++ {
+				to := i + int(min(longestOf[s], length))
 				c := cost + model.length[s]
+				t := token{int32(from - i), lastCode}
 				for e := from; e <= to; e++ {
 					if c < costs[e] {
-						costs[e], steps[e] = c, token{int32(e - i), lastCode}
+						costs[e], steps[e] = c, t
 					}
+					t.n++
 				}
-				if from = to + 1; l >= length {
-					break
-				}
+				from = to + 1
 			}
 			continue
 		}
 		for s, l := range longestOf {
 			l = min(l, length)
 			if c := cost + model.length[s]; c < costs[i+int(l)] {
-				costs[i+int(l)] = c
-				steps[i+int(l)] = token{l, lastCode}
+				costs[i+int(l)], steps[i+int(l)] = c, token{l, lastCode}
 			}
 			if l == length {
 				break

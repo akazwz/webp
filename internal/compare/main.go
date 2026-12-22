@@ -2,9 +2,9 @@
 //
 //	go run ./internal/compare [-only regexp] [image files]
 //
-// Without arguments it uses a synthetic image. Times are the best of a few
-// runs. Animated GIF files are compared with gif2webp. Times of libwebp are what its tools report for the coding alone,
-// without starting up and accessing files. Quality is measured in RGB on what
+// Without arguments it uses a synthetic image. Animated GIF files are compared
+// with gif2webp. Times are the best of a few runs. Those of libwebp are what its
+// tools report for the coding alone, without starting up and accessing files. Quality is measured in RGB on what
 // dwebp decodes, for both encoders.
 package main
 
@@ -139,6 +139,11 @@ func compare(dir, name string, src image.Image) error {
 			return err
 		}
 		args := append([]string{"-v", pam, "-o", theirs}, s.cwebp...)
+		if !s.ours.Lossless {
+			// Otherwise, cwebp converts the colors while it reads the file,
+			// and does not count that.
+			args = append(args, "-crop", "0", "0", strconv.Itoa(m.Rect.Dx()), strconv.Itoa(m.Rect.Dy()))
+		}
 		encodeTheirs, err := best(func() (time.Duration, error) { return reported("cwebp", args...) })
 		if err != nil {
 			return err

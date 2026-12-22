@@ -1,6 +1,7 @@
 package vp8
 
 import (
+	"encoding/binary"
 	"math/bits"
 
 	"github.com/akazwz/webp/internal/dsp"
@@ -51,8 +52,8 @@ const (
 )
 
 func (e *encoder) chooseModes() {
-	e.predictLuma()
-	e.predictChroma()
+	e.predictLuma(numModes)
+	e.predictChroma(numModes)
 	if e.opts.Effort == EffortFast {
 		e.chooseByError()
 		return
@@ -94,7 +95,11 @@ func (e *encoder) choose16() {
 	flat := e.isFlatSource()
 	best, s := e.score, e.trial
 	best.score = maxScore
+	exact := e.exactMode(e.src[:], pred16[:], 16)
 	for mode := range e.numModes {
+		if exact >= 0 && mode != exact {
+			continue
+		}
 		e.code16(s, mode, e.tmp[:])
 		s.distortion = int64(dsp.SSE16(e.src[:], e.tmp[:], 16))
 		e.textures(e.tmp[:], &texture)
@@ -139,6 +144,18 @@ func (e *encoder) choose16() {
 			seg.maxEdge = max(seg.maxEdge, v, -v)
 		}
 	}
+}
+
+// exactMode returns the first mode that predicts the source without error, or
+// -1. Usually that is an area of a single color, where trying anything else
+// would be a waste of time.
+func (e *encoder) exactMode(src []byte, preds []int, rows int) int {
+	for mode, o := range preds[:e.numModes] {
+		if dsp.SSE16(src, e.pred[o:], rows) == 0 {
+			return mode
+		}
+	}
+	return -1
 }
 
 // swapOut makes the luma in tmp the best reconstruction.
@@ -243,16 +260,16 @@ func (e *encoder) loadI4(i int) {
 	o := 4*(i>>2)*stride + 4*(i&3)
 	for y := 0; y < 4; y++ {
 		p := e.src[o+y*stride:][:4]
+		v := uint64(binary.LittleEndian.Uint32(p)) * (1<<32 + 1)
 		row := e.src4[y*stride:][:16]
-		copy(row, p)
-		copy(row[4:], row[:4])
-		copy(row[8:], row[:8])
+		binary.LittleEndian.PutUint64(row, v)
+		binary.LittleEndian.PutUint64(row[8:], v)
 	}
 }
 
 func copy4x4(dst, src []byte) {
 	for y := 0; y < 4; y++ {
-		copy(dst[y*stride:][:4], src[y*stride:])
+		*(*[4]byte)(dst[y*stride:]) = [4]byte(src[y*stride:])
 	}
 }
 
@@ -268,7 +285,7 @@ func (e *encoder) choose4() {
 	s.update(seg.lambdaMode)
 	headerBits := 0
 	top, left := e.topCtx[e.x], e.leftCtx
-	pred, rec := e.pred[predI4:], e.rec4[:]
+	pred, cand, rec := e.pred[predI4:], e.rec4[4*stride:], e.rec4[:4*stride]
 	e.startI4()
 	for i := range 16 {
 		e.loadI4(i)
@@ -279,80 +296,77 @@ func (e *encoder) choose4() {
 
 		var srcTexture [4]int32
 		dsp.Texture4(e.src4[:], &srcTexture)
-		var levels [3][4]block
-		var masks [3]uint64
-		var sse, texture [3][4]int32
-		var scores [12]int64
-		first := 0
-		for g := range levels {
-			// Modes 0 to 3, 4 to 7, and 8 to 9 with two unused blocks.
-			o := g>>1*4*stride + g&1*16
-			var c [4]block
-			dsp.ForwardDCT4(e.src4[:], pred[o:], &c)
-			if e.opts.Effort == EffortBest {
-				for k := range c {
-					masks[g] |= uint64(e.trellis(&c[k], &levels[g][k], ctx, typeI4, &seg.y1, seg.trellisI4)) << (16 * k)
-				}
-			} else {
-				masks[g] = dsp.Quantize4(&c, &levels[g], &seg.y1)
-			}
-			dsp.InverseDCT4(pred[o:], &c, rec[o:])
-			dsp.SSE4(e.src4[:], rec[o:], &sse[g])
-			dsp.Texture4(rec[o:], &texture[g])
-			for k := range 4 {
-				texture[g][k] = int32((seg.lambdaTexture*textureLoss(texture[g][k], srcTexture[k]) + 128) >> 8)
-				scores[4*g+k] = 256 * int64(sse[g][k]+texture[g][k])
-			}
+		modes := e.promisingModes(pred, modeCosts)
+		for k, mode := range modes {
+			copy4x4(cand[4*k:], pred[mode>>3*4*stride+mode&7*4:])
 		}
-		for mode, c := range modeCosts {
-			scores[mode] += int64(c) * seg.lambdaI4
-			if scores[mode] < scores[first] {
-				first = mode
+		c, levels := &e.coeffs, &e.levels
+		var masks uint64
+		var sse, texture [4]int32
+		var scores [4]int64
+		dsp.ForwardDCT4(e.src4[:], cand, c)
+		if e.opts.Effort == EffortBest {
+			for k := range c {
+				masks |= uint64(e.trellis(&c[k], &levels[k], ctx, typeI4, &seg.y1, seg.trellisI4)) << (16 * k)
+			}
+		} else {
+			masks = dsp.Quantize4(c, levels, &seg.y1)
+		}
+		dsp.InverseDCT4(cand, c, rec)
+		dsp.SSE4(e.src4[:], rec, &sse)
+		dsp.Texture4(rec, &texture)
+		first := 0
+		for k, mode := range modes {
+			texture[k] = int32((seg.lambdaTexture*textureLoss(texture[k], srcTexture[k]) + 128) >> 8)
+			scores[k] = 256*int64(sse[k]+texture[k]) + int64(modeCosts[mode])*seg.lambdaI4
+			if scores[k] < scores[first] {
+				first = k
 			}
 		}
 		// The rate only adds to the score. Starting with the most promising
 		// mode saves computing it for most of the others.
 		best, bestScore, bestRate := first, int64(maxScore), 0
-		for i := -1; i < numModesI4; i++ {
-			mode := i
+		for i := -1; i < len(modes); i++ {
+			k := i
 			if i < 0 {
-				mode = first
+				k = first
 			} else if i == first {
 				continue
 			}
-			if scores[mode] >= bestScore {
+			if scores[k] >= bestScore {
 				continue
 			}
 			limit := noLimit
 			if i >= 0 {
-				limit = int((bestScore - scores[mode]) / seg.lambdaI4)
+				limit = int((bestScore - scores[k]) / seg.lambdaI4)
 			}
-			mask := uint16(masks[mode>>2] >> (16 * (mode & 3)))
+			mask := uint16(masks >> (16 * k))
 			rate := 0
-			if mode > 0 && bits.OnesCount16(mask&^1) <= flatLimitI4 {
+			if modes[k] > 0 && bits.OnesCount16(mask&^1) <= flatLimitI4 {
 				rate = flatPenalty
 			}
-			rate += e.blockCost(typeI4, 0, ctx, &levels[mode>>2][mode&3], mask, limit-rate)
-			if score := scores[mode] + int64(rate)*seg.lambdaI4; score < bestScore {
-				best, bestScore, bestRate = mode, score, rate
+			rate += e.blockCost(typeI4, 0, ctx, &levels[k], mask, limit-rate)
+			if score := scores[k] + int64(rate)*seg.lambdaI4; score < bestScore {
+				best, bestScore, bestRate = k, score, rate
 			}
 		}
-		mask := uint16(masks[best>>2] >> (16 * (best & 3)))
+		mode := modes[best]
+		mask := uint16(masks >> (16 * best))
 		nz := min(mask, 1)
-		s.distortion += int64(sse[best>>2][best&3])
-		s.texture += int64(texture[best>>2][best&3])
-		s.header += int64(modeCosts[best])
+		s.distortion += int64(sse[best])
+		s.texture += int64(texture[best])
+		s.header += int64(modeCosts[mode])
 		s.rate += int64(bestRate)
 		s.nz |= uint32(nz) << i
 		s.update(seg.lambdaMode)
-		headerBits += int(modeCosts[best])
+		headerBits += int(modeCosts[mode])
 		if s.score >= e.score.score || headerBits > e.maxI4Bits {
 			return
 		}
-		s.modes[i] = uint8(best)
-		s.luma[i>>2][i&3] = levels[best>>2][best&3]
+		s.modes[i] = uint8(mode)
+		s.luma[i>>2][i&3] = levels[best]
 		s.lumaMask[i>>2] = s.lumaMask[i>>2]&^(0xffff<<(16*(i&3))) | uint64(mask)<<(16*(i&3))
-		r := rec[best>>3*4*stride+best&7*4:]
+		r := rec[4*best:]
 		copy4x4(e.tmp[4*(i>>2)*stride+4*(i&3):], r)
 		e.border.update(i, r)
 		*t, *l = uint8(nz), uint8(nz)
@@ -363,6 +377,29 @@ func (e *encoder) choose4() {
 	e.mb.modes = s.modes
 }
 
+// promisingModes returns the 4x4 modes whose predictions come closest to the
+// source.
+func (e *encoder) promisingModes(pred []byte, modeCosts *[10]uint16) (best [4]int) {
+	var sse [3][4]int32
+	for g := range sse {
+		dsp.SSE4(e.src4[:], pred[g>>1*4*stride+g&1*16:], &sse[g])
+	}
+	keys := [4]int64{maxScore, maxScore, maxScore, maxScore}
+	for mode, cost := range modeCosts {
+		key := (256*int64(sse[mode>>2][mode&3])+int64(cost)*e.seg.lambdaI4)<<4 | int64(mode)
+		if key >= keys[3] {
+			continue
+		}
+		keys[2], keys[3] = min(keys[2], key), max(keys[2], key)
+		keys[1], keys[2] = min(keys[1], keys[2]), max(keys[1], keys[2])
+		keys[0], keys[1] = min(keys[0], keys[1]), max(keys[0], keys[1])
+	}
+	for i, k := range keys {
+		best[i] = int(k & 15)
+	}
+	return best
+}
+
 func (e *encoder) chooseChroma() {
 	seg, s := e.seg, e.trial
 	var bestLevels [2][4]block
@@ -371,7 +408,11 @@ func (e *encoder) chooseChroma() {
 	var bestNZ uint32
 	best := int64(maxScore)
 	src := e.src[offU:]
+	exact := e.exactMode(src, predC[:], 8)
 	for mode := range e.numModes {
+		if exact >= 0 && mode != exact {
+			continue
+		}
 		e.codeChroma(s, mode, e.tmp[:])
 		s.distortion = int64(dsp.SSE16(src, e.tmp[offU:], 8))
 		s.texture = 0
@@ -405,7 +446,7 @@ func (e *encoder) chooseChroma() {
 
 func copyChroma(dst, src []byte) {
 	for y := 0; y < 8; y++ {
-		copy(dst[y*stride+offU:][:16], src[y*stride+offU:])
+		*(*[16]byte)(dst[y*stride+offU:]) = [16]byte(src[y*stride+offU:])
 	}
 }
 

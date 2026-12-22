@@ -106,20 +106,22 @@ func (b *i4Border) update(i int, rec []byte) {
 func predictMode(dst, top, left []byte, corner byte, size, mode int) {
 	switch {
 	case mode == modeTM && top != nil && left != nil:
-		for y, l := range left[:size] {
-			row := dst[y*stride:][:size]
-			d := int(l) - int(corner)
-			for x, t := range top[:size] {
-				row[x] = clip8(int(t) + d)
-			}
-		}
+		dsp.PredictTM(dst, top[:size], left[:size], corner)
 	case mode == modeV, mode == modeTM && top != nil:
 		if top == nil {
 			fill(dst, 127, size)
 			return
 		}
+		if size == 16 {
+			row := [16]byte(top)
+			for y := range size {
+				*(*[16]byte)(dst[y*stride:]) = row
+			}
+			return
+		}
+		row := [8]byte(top)
 		for y := range size {
-			copy(dst[y*stride:][:size], top)
+			*(*[8]byte)(dst[y*stride:]) = row
 		}
 	case mode == modeH, mode == modeTM:
 		if left == nil {

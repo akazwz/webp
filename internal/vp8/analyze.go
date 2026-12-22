@@ -19,21 +19,13 @@ func (e *encoder) analyze() {
 				copy(e.topU[8*e.x:][:8], pic.U[(8*e.y-1)*stC+8*e.x:])
 				copy(e.topV[8*e.x:][:8], pic.V[(8*e.y-1)*stC+8*e.x:])
 			}
-			e.predictLuma()
-			e.predictChroma()
-
+			const modes = modeTM + 1
+			e.predictLuma(modes)
+			e.predictChroma(modes)
 			luma, chroma := 0, 0
-			for mode := modeDC; mode <= modeTM; mode++ {
-				var h coeffHistogram
-				for y := 0; y < 16; y += 4 {
-					h.add(e.src[y*stride:], e.pred[pred16[mode]+y*stride:])
-				}
-				luma = max(luma, h.alpha())
-				h = coeffHistogram{}
-				for y := 0; y < 8; y += 4 {
-					h.add(e.src[y*stride+offU:], e.pred[predC[mode]+y*stride:])
-				}
-				chroma = max(chroma, h.alpha())
+			for mode := range modes {
+				luma = max(luma, e.spread(e.src[:], e.pred[pred16[mode]:], 16))
+				chroma = max(chroma, e.spread(e.src[offU:], e.pred[predC[mode]:], 8))
 			}
 			alpha := clamp(255-(3*luma+chroma+2)>>2, 0, 255)
 			e.mb.alpha = uint8(alpha)
@@ -57,40 +49,35 @@ func (e *encoder) analyze() {
 	e.assignSegments(&histogram)
 }
 
-type coeffHistogram [32]int
-
-func (h *coeffHistogram) add(src, pred []byte) {
-	var c [4]block
-	dsp.ForwardDCT4(src, pred, &c)
-	dsp.Bins4(&c)
+// spread is high if the coefficients of the residuals spread far relative to
+// their main peak.
+func (e *encoder) spread(src, pred []byte, rows int) int {
+	if dsp.SSE16(src, pred, rows) == 0 {
+		return 0
+	}
 	// Separate counters avoid waiting for the previous increment, as most
 	// coefficients fall into the first bin.
 	var n [4][32]uint8
-	for i := range c {
-		for k := 0; k < 16; k += 4 {
-			v := (*[4]int16)(c[i][k:])
-			n[0][v[0]&31]++
-			n[1][v[1]&31]++
-			n[2][v[2]&31]++
-			n[3][v[3]&31]++
+	var c [4]block
+	for y := 0; y < rows; y += 4 {
+		dsp.ForwardDCT4(src[y*stride:], pred[y*stride:], &c)
+		dsp.Bins4(&c)
+		for i := range c {
+			for k := 0; k < 16; k += 4 {
+				v := (*[4]int16)(c[i][k:])
+				n[0][v[0]&31]++
+				n[1][v[1]&31]++
+				n[2][v[2]&31]++
+				n[3][v[3]&31]++
+			}
 		}
 	}
-	for i := range h {
-		h[i] += int(n[0][i]) + int(n[1][i]) + int(n[2][i]) + int(n[3][i])
-	}
-}
-
-// alpha is high if coefficients spread far relative to their main peak.
-func (h *coeffHistogram) alpha() int {
-	peak, last := 0, 1
-	for i, n := range h {
-		if n > 0 {
-			peak = max(peak, n)
+	peak, last := 0, 0
+	for i := range 32 {
+		if sum := int(n[0][i]) + int(n[1][i]) + int(n[2][i]) + int(n[3][i]); sum > 0 {
+			peak = max(peak, sum)
 			last = i
 		}
-	}
-	if peak <= 1 {
-		return 0
 	}
 	return 2 * 255 * last / peak
 }

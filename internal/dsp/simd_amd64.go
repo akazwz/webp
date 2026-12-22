@@ -39,19 +39,29 @@ func high16(lo, hi archsimd.Uint32x4) archsimd.Uint16x8 {
 
 func lookup(v, idx archsimd.Uint8x16) archsimd.Uint8x16 { return v.LookupModOrZero(idx.BitsToInt8()) }
 
-// mulHigh returns the high halves of the signed products.
-func mulHigh(a, k archsimd.Int16x8) archsimd.Int16x8 {
-	var zero archsimd.Int16x8
-	k = k.InterleaveLo(zero)
-	lo := a.InterleaveLo(zero).DotProductPairs(k).ShiftAllRight(16)
-	hi := a.InterleaveHi(zero).DotProductPairs(k).ShiftAllRight(16)
-	return lo.ConcatSaturateToInt16(hi)
+// Factors for DotProductPairs on sign-extended elements.
+var rotation = struct{ cos, sin [16]int16 }{
+	cos: [16]int16{20091, 0, 20091, 0, 20091, 0, 20091, 0, 20091, 0, 20091, 0, 20091, 0, 20091, 0},
+	sin: [16]int16{-30068, 0, -30068, 0, -30068, 0, -30068, 0, -30068, 0, -30068, 0, -30068, 0, -30068, 0},
+}
+
+// rotate returns a*sin - b*cos and a*cos + b*sin, where cos is 1 + 20091/65536
+// and sin is 35468/65536. Each product is rounded down.
+func rotate(a, b archsimd.Int16x8) (c, d archsimd.Int16x8) {
+	cos, sin := archsimd.LoadInt16x16Array(&rotation.cos), archsimd.LoadInt16x16Array(&rotation.sin)
+	x := a.Enlarge().ExtendToInt32().ToBits().ReshapeToUint16s().BitsToInt16()
+	y := b.Enlarge().ExtendToInt32().ToBits().ReshapeToUint16s().BitsToInt16()
+	v := x.DotProductPairs(sin).ShiftAllRight(16).Sub(y.DotProductPairs(cos).ShiftAllRight(16))
+	w := x.DotProductPairs(cos).ShiftAllRight(16).Add(y.DotProductPairs(sin).ShiftAllRight(16))
+	p := v.ConcatSaturateToInt16Grouped(w)
+	lo, hi := p.Lo(), p.Hi()
+	return lo64(lo, hi).Add(a.Sub(b)), hi64(lo, hi).Add(a.Add(b))
 }
 
 // mulAddHigh returns the high halves of a*k + {b0, b1}, computed in 32 bits.
 func mulAddHigh(a, k archsimd.Uint16x8, b0, b1 archsimd.Uint32x4) archsimd.Uint16x8 {
-	return high16(a.ExtendToUint32().Mul(k.ExtendToUint32()).Add(b0),
-		a.HiToLo().ExtendToUint32().Mul(k.HiToLo().ExtendToUint32()).Add(b1))
+	p := a.Enlarge().ExtendToUint32().Mul(k.Enlarge().ExtendToUint32()).Add(b0.Enlarge().SetHi(b1))
+	return high16(p.Lo(), p.Hi())
 }
 
 func sse16SIMD(a, b []byte, rows int) int {

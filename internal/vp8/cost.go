@@ -67,12 +67,12 @@ func (e *encoder) blockCost(typ, first, ctx int, levels *block, nonZero uint16, 
 	if last < first {
 		return bitCost(false, p0)
 	}
-	costs := &e.costs[typ]
+	costs := &e.byPos[typ]
 	cost := 0
 	if ctx == 0 {
 		cost = bitCost(true, p0)
 	}
-	table := &costs[bands[first&15]&7][ctx]
+	table := &costs[first&15][ctx]
 	for n := first; n < last; n++ {
 		v := int(levels[n&15])
 		v = max(v, -v)
@@ -80,7 +80,7 @@ func (e *encoder) blockCost(typ, first, ctx int, levels *block, nonZero uint16, 
 		if cost > limit {
 			return cost
 		}
-		table = &costs[bands[(n+1)&15]&7][min(v, 2)]
+		table = &costs[(n+1)&15][min(v, 2)]
 	}
 	v := int(levels[last&15])
 	v = max(v, -v)

@@ -76,6 +76,14 @@ func TestPixelKernelsMatch(t *testing.T) {
 			t.Fatalf("SSE4 differs: %v %v", u, v)
 		}
 		if n%16 == 0 {
+			for _, size := range []int{8, 16} {
+				p, q := make([]byte, 16*Stride), make([]byte, 16*Stride)
+				predictTMScalar(p, a[:size], b[:size], a[40])
+				predictTMSIMD(q, a[:size], b[:size], a[40])
+				if !bytes.Equal(p, q) {
+					t.Fatalf("PredictTM differs for size %d", size)
+				}
+			}
 			rows := 1 + r.IntN(16)
 			if p, q := sse16Scalar(a, b, rows), sse16SIMD(a, b, rows); p != q {
 				t.Fatalf("SSE16 differs: %d %d", p, q)

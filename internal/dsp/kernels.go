@@ -120,6 +120,16 @@ func Predict4(dst []byte, border *[16]byte, mode int) {
 	predict4Scalar(dst, border, &s, mode)
 }
 
+// PredictTM writes the TrueMotion prediction of a block with sides of 8 or 16:
+// the sample above plus the change from the corner to the sample on the left.
+func PredictTM(dst, top, left []byte, corner byte) {
+	if useSIMD {
+		predictTMSIMD(dst, top, left, corner)
+		return
+	}
+	predictTMScalar(dst, top, left, corner)
+}
+
 // PredictAll4 writes all ten predictions, eight side by side and two below.
 // It may overwrite the two blocks after those.
 func PredictAll4(dst []byte, border *[16]byte) {

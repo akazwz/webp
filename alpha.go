@@ -94,40 +94,64 @@ func gradient(left, top, corner byte) int {
 	return min(max(int(left)+int(top)-int(corner), 0), 255)
 }
 
+// filterAlpha returns the differences between samples and their predictions.
 func filterAlpha(alpha []byte, width, filter int) []byte {
 	out := make([]byte, len(alpha))
-	for i, a := range alpha {
-		out[i] = a - predictAlpha(alpha, i, width, filter)
+	out[0] = alpha[0]
+	for x := 1; x < width; x++ {
+		out[x] = alpha[x] - alpha[x-1]
+	}
+	for y := width; y < len(alpha); y += width {
+		dst, row, top := out[y:][:width], alpha[y:][:width], alpha[y-width:][:width]
+		dst[0] = row[0] - top[0]
+		switch filter {
+		case filterHorizontal:
+			for x := 1; x < len(row); x++ {
+				dst[x] = row[x] - row[x-1]
+			}
+		case filterVertical:
+			for x := 1; x < len(row); x++ {
+				dst[x] = row[x] - top[x]
+			}
+		case filterGradient:
+			for x := 1; x < len(row); x++ {
+				dst[x] = row[x] - byte(gradient(row[x-1], top[x], top[x-1]))
+			}
+		}
 	}
 	return out
 }
 
+// unfilterAlpha undoes filterAlpha in place. The first row and column know only
+// one neighbor.
 func unfilterAlpha(alpha []byte, width, filter int) {
 	if filter == filterNone {
 		return
 	}
-	for i := range alpha {
-		alpha[i] += predictAlpha(alpha, i, width, filter)
+	for x := 1; x < width; x++ {
+		alpha[x] += alpha[x-1]
 	}
-}
-
-// predictAlpha predicts sample i from the ones before it. The first row and
-// column know only one neighbor.
-func predictAlpha(alpha []byte, i, width, filter int) byte {
-	x := i % width
-	switch {
-	case i == 0:
-		return 0
-	case i < width:
-		return alpha[i-1]
-	case x == 0:
-		return alpha[i-width]
-	case filter == filterHorizontal:
-		return alpha[i-1]
-	case filter == filterVertical:
-		return alpha[i-width]
+	for y := width; y < len(alpha); y += width {
+		row, top := alpha[y:][:width], alpha[y-width:][:width]
+		left := row[0] + top[0]
+		row[0] = left
+		switch filter {
+		case filterHorizontal:
+			for x := 1; x < len(row); x++ {
+				left += row[x]
+				row[x] = left
+			}
+		case filterVertical:
+			for x := 1; x < len(row); x++ {
+				row[x] += top[x]
+			}
+		case filterGradient:
+			for x := 1; x < len(row); x++ {
+				left = row[x] + byte(gradient(left, top[x], top[x-1]))
+				row[x] = left
+			}
+		}
 	}
-	return byte(gradient(alpha[i-1], alpha[i-width], alpha[i-width-1]))
 }
 
 // decodeAlpha decodes the payload of an ALPH chunk.

@@ -265,7 +265,7 @@ func TestLargeImages(t *testing.T) {
 func TestReproducible(t *testing.T) {
 	t.Parallel()
 	m := testimage.WithAlpha(testimage.Photo(400, 300))
-	for i, want := range []uint32{0xd84ff391, 0x5390d238, 0xde9a7bdb, 0x0c16c5a3, 0x07382549, 0xc5207dd9} {
+	for i, want := range []uint32{0xd84ff391, 0x5390d238, 0xcc63effd, 0x0c16c5a3, 0x38ca3a76, 0xc5207dd9} {
 		o := Options{Lossless: i%2 != 0, Compression: levels[i/2]}
 		if got := crc32.ChecksumIEEE(encode(t, m, &o)); got != want {
 			t.Errorf("%+v: checksum %#08x, want %#08x", o, got, want)

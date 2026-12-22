@@ -88,11 +88,15 @@ type channelCounts [4][256]uint32
 
 func (c *channelCounts) add(pix []uint32) {
 	for _, p := range pix {
-		c[0][p&255]++
-		c[1][p>>8&255]++
-		c[2][p>>16&255]++
-		c[3][p>>24]++
+		c.addPixel(p)
 	}
+}
+
+func (c *channelCounts) addPixel(p uint32) {
+	c[0][p&255]++
+	c[1][p>>8&255]++
+	c[2][p>>16&255]++
+	c[3][p>>24]++
 }
 
 // varyingChannels returns which channels have more than one value, in the
@@ -363,9 +367,14 @@ func decorrelate(pix []uint32, width, height, bits, steps int) []uint32 {
 
 func subtractGreen(pix []uint32) {
 	for i, p := range pix {
-		g := p >> 8 & 255
-		pix[i] = p&^oddBytes | (p|^uint32(oddBytes)-(g<<16|g))&oddBytes
+		pix[i] = withoutGreen(p)
 	}
+}
+
+// withoutGreen subtracts green from red and blue.
+func withoutGreen(p uint32) uint32 {
+	g := p >> 8 & 255
+	return p&^oddBytes | (p|^uint32(oddBytes)-(g<<16|g))&oddBytes
 }
 
 // palette returns the colors of an image in ascending order, or nil if there
