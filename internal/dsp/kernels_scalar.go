@@ -1,0 +1,15 @@
+//go:build !go1.28 || !(arm64 || amd64)
+
+package dsp
+
+const useSIMD = false
+
+func forwardDCT4SIMD(src, pred []byte, out *[4]Block)          { panic("dsp: no SIMD") }
+func inverseDCT4SIMD(pred []byte, in *[4]Block, dst []byte)    { panic("dsp: no SIMD") }
+func quantize4SIMD(coeffs, levels *[4]Block, m *Matrix) uint32 { panic("dsp: no SIMD") }
+func texture4SIMD(p []byte, out *[4]int32)                     { panic("dsp: no SIMD") }
+func sse16SIMD(a, b []byte, rows int) int                      { panic("dsp: no SIMD") }
+func sse4SIMD(a, b []byte, out *[4]int32)                      { panic("dsp: no SIMD") }
+
+func filterRowsSIMD(a, b []byte, stride int, e Edge)    { panic("dsp: no SIMD") }
+func filterColumnsSIMD(a, b []byte, stride int, e Edge) { panic("dsp: no SIMD") }

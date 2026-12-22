@@ -1,0 +1,524 @@
+package vp8
+
+import (
+	"errors"
+
+	"webp/internal/dsp"
+)
+
+var (
+	errFormat    = errors.New("vp8: invalid format")
+	errTruncated = errors.New("vp8: unexpected end of data")
+)
+
+const headerSize = 10
+
+// DecodeConfig returns the dimensions of a frame.
+func DecodeConfig(data []byte) (width, height int, err error) {
+	if len(data) < headerSize {
+		return 0, 0, errTruncated
+	}
+	if data[0]&1 != 0 || data[0]>>1&7 > 3 || data[3] != 0x9d || data[4] != 0x01 || data[5] != 0x2a {
+		return 0, 0, errFormat
+	}
+	// The upper two bits are a scale for display, which WebP ignores.
+	width = (int(data[6]) | int(data[7])<<8) & 0x3fff
+	height = (int(data[8]) | int(data[9])<<8) & 0x3fff
+	if width == 0 || height == 0 {
+		return 0, 0, errFormat
+	}
+	return width, height, nil
+}
+
+type decoder struct {
+	pic        *Picture
+	mbW, mbH   int
+	r          boolReader    // first partition
+	partitions [8]boolReader // coefficients
+	numParts   int
+
+	useSegments, updateMap bool
+	treeProbs              [3]uint8
+	quant                  [4]decoderQuant
+	filters                [4][2]loopFilter // by segment and whether modes are 4x4
+	simpleFilter           bool
+	filtering              bool
+	skipProb               uint8
+	useSkip                bool
+	probs                  coeffProbs
+
+	topModes  []uint8
+	leftModes [4]uint8
+	topCtx    []contexts
+	leftCtx   contexts
+	mbs       []decodedMB // of the current row
+
+	coeffs [6][4]block // four rows of luma, two of U, U, V, V
+	nzRows [6]uint8    // a bit per block with coefficients
+	work   [workLen]byte
+}
+
+type decoderQuant struct{ y1, y2, uv [2]int32 }
+
+type decodedMB struct {
+	filter  loopFilter
+	segment uint8
+	modes   [16]uint8
+	modeUV  uint8
+	is4x4   bool
+	skip    bool
+}
+
+// Decode decodes a frame.
+func Decode(data []byte) (*Picture, error) {
+	width, height, err := DecodeConfig(data)
+	if err != nil {
+		return nil, err
+	}
+	first := int(data[0])>>5 | int(data[1])<<3 | int(data[2])<<11
+	data = data[headerSize:]
+	if first > len(data) {
+		return nil, errTruncated
+	}
+	d := &decoder{r: newBoolReader(data[:first])}
+	if err := d.header(data[first:]); err != nil {
+		return nil, err
+	}
+	d.pic = NewPicture(width, height)
+	d.mbW, d.mbH = d.pic.mbW(), d.pic.mbH()
+	d.topModes = make([]uint8, 4*d.mbW)
+	d.topCtx = make([]contexts, d.mbW)
+	d.mbs = make([]decodedMB, d.mbW)
+
+	// Prediction uses unfiltered samples of the row above, so filtering lags
+	// behind and saved rows stand in for the picture.
+	top := newTopRow(d.mbW)
+	for y := range d.mbH {
+		d.leftModes, d.leftCtx = [4]uint8{}, contexts{}
+		r := &d.partitions[y&(d.numParts-1)]
+		for x := range d.mbs {
+			d.readModes(x)
+			d.readCoefficients(r, x)
+			d.reconstruct(x, y, top)
+		}
+		if d.r.overrun() || r.overrun() {
+			return nil, errTruncated
+		}
+		if d.filtering {
+			d.filterRow(y)
+		}
+	}
+	return d.pic, nil
+}
+
+func (d *decoder) header(rest []byte) error {
+	r := &d.r
+	r.uint(1) // color space
+	r.uint(1) // clamping is always done
+	var segQuant, segFilter [4]int
+	absolute := false
+	d.useSegments = r.flag()
+	if d.useSegments {
+		d.updateMap = r.flag()
+		if r.flag() {
+			absolute = r.flag()
+			for i := range segQuant {
+				segQuant[i] = r.flagged(7)
+			}
+			for i := range segFilter {
+				segFilter[i] = r.flagged(6)
+			}
+		}
+		if d.updateMap {
+			for i := range d.treeProbs {
+				d.treeProbs[i] = 255
+				if r.flag() {
+					d.treeProbs[i] = uint8(r.uint(8))
+				}
+			}
+		}
+	}
+
+	d.simpleFilter = r.flag()
+	level := r.uint(6)
+	sharpness := r.uint(3)
+	var refDelta, modeDelta int
+	if r.flag() && r.flag() {
+		for i := range 8 {
+			if r.flag() {
+				v := r.signed(6)
+				switch i {
+				case 0: // intra-coded frame
+					refDelta = v
+				case 4: // 4x4 modes
+					modeDelta = v
+				}
+			}
+		}
+	}
+
+	d.numParts = 1 << r.uint(2)
+	sizes := 3 * (d.numParts - 1)
+	if len(rest) < sizes {
+		return errTruncated
+	}
+	data := rest[sizes:]
+	for i := range d.numParts {
+		n := len(data)
+		if i < d.numParts-1 {
+			s := rest[3*i:]
+			n = min(n, int(s[0])|int(s[1])<<8|int(s[2])<<16)
+		}
+		d.partitions[i] = newBoolReader(data[:n])
+		data = data[n:]
+	}
+
+	base := r.uint(7)
+	var delta [5]int
+	for i := range delta {
+		delta[i] = r.flagged(4)
+	}
+	for i := range d.quant {
+		q, f := base, level
+		if d.useSegments {
+			if absolute {
+				q, f = segQuant[i], segFilter[i]
+			} else {
+				q, f = q+segQuant[i], f+segFilter[i]
+			}
+		}
+		at := func(k, hi int) int { return clamp(q+delta[k], 0, hi) }
+		d.quant[i] = decoderQuant{
+			y1: [2]int32{int32(dcTable[at(0, 127)]), int32(acTable[clamp(q, 0, 127)])},
+			y2: [2]int32{2 * int32(dcTable[at(1, 127)]), max(int32(acTable[at(2, 127)])*155/100, 8)},
+			uv: [2]int32{int32(dcTable[at(3, 117)]), int32(acTable[at(4, 127)])},
+		}
+		f = clamp(f, 0, 63) + refDelta
+		d.filters[i] = [2]loopFilter{newLoopFilter(f, sharpness), newLoopFilter(f+modeDelta, sharpness)}
+	}
+	d.filtering = level != 0
+
+	r.flag() // whether to keep the probabilities for the next frame
+	d.probs = defaultCoeffProbs
+	for typ := range d.probs {
+		for b := range d.probs[typ] {
+			for c := range d.probs[typ][b] {
+				for i := range d.probs[typ][b][c] {
+					if r.get(coeffUpdateProbs[typ][b][c][i]) {
+						d.probs[typ][b][c][i] = uint8(r.uint(8))
+					}
+				}
+			}
+		}
+	}
+	d.useSkip = r.flag()
+	if d.useSkip {
+		d.skipProb = uint8(r.uint(8))
+	}
+	if r.overrun() {
+		return errTruncated
+	}
+	return nil
+}
+
+func (d *decoder) readModes(x int) {
+	r, mb := &d.r, &d.mbs[x]
+	mb.segment = 0
+	if d.updateMap {
+		if r.get(d.treeProbs[0]) {
+			mb.segment = 2
+		}
+		if r.get(d.treeProbs[1+mb.segment>>1]) {
+			mb.segment++
+		}
+	}
+	mb.skip = d.useSkip && r.get(d.skipProb)
+	mb.is4x4 = !r.get(145)
+	top := d.topModes[4*x:][:4]
+	if mb.is4x4 {
+		for i := range mb.modes {
+			mode := readMode4(r, &subModeProbs[top[i&3]][d.leftModes[i>>2]])
+			mb.modes[i] = mode
+			top[i&3], d.leftModes[i>>2] = mode, mode
+		}
+	} else {
+		mode := uint8(modeDC)
+		if r.get(156) {
+			mode = modeH
+			if r.get(128) {
+				mode = modeTM
+			}
+		} else if r.get(163) {
+			mode = modeV
+		}
+		mb.modes[0] = mode
+		for i := range top {
+			top[i], d.leftModes[i] = mode, mode
+		}
+	}
+	mb.modeUV = modeDC
+	if r.get(142) {
+		mb.modeUV = modeV
+		if r.get(114) {
+			mb.modeUV = modeH
+			if r.get(183) {
+				mb.modeUV = modeTM
+			}
+		}
+	}
+}
+
+func readMode4(r *boolReader, p *[9]uint8) uint8 {
+	switch {
+	case !r.get(p[0]):
+		return modeDC
+	case !r.get(p[1]):
+		return modeTM
+	case !r.get(p[2]):
+		return modeV
+	case !r.get(p[3]):
+		if !r.get(p[4]) {
+			return modeH
+		}
+		if !r.get(p[5]) {
+			return modeRD
+		}
+		return modeVR
+	case !r.get(p[6]):
+		return modeLD
+	case !r.get(p[7]):
+		return modeVL
+	case !r.get(p[8]):
+		return modeHD
+	}
+	return modeHU
+}
+
+// readCoefficients reads the levels of a macroblock and dequantizes them.
+func (d *decoder) readCoefficients(r *boolReader, x int) {
+	mb := &d.mbs[x]
+	top, left := &d.topCtx[x], &d.leftCtx
+	inner := 0
+	if mb.is4x4 {
+		inner = 1
+	}
+	mb.filter = d.filters[mb.segment][inner]
+	d.nzRows = [6]uint8{}
+	if mb.skip {
+		dcTop, dcLeft := top[contextDC], left[contextDC]
+		*top, *left = contexts{}, contexts{}
+		if mb.is4x4 {
+			top[contextDC], left[contextDC] = dcTop, dcLeft
+		}
+		mb.filter.inner = mb.is4x4
+		return
+	}
+	d.coeffs = [6][4]block{}
+	q := &d.quant[mb.segment]
+	typ, first := typeI4, 0
+	any := uint8(0)
+	if !mb.is4x4 {
+		var dc, out block
+		nz := d.readBlock(r, typeI16DC, top[contextDC]+left[contextDC], &q.y2, 0, &dc)
+		top[contextDC], left[contextDC] = nz, nz
+		if nz != 0 {
+			any = 1
+			inverseWHT(&dc, &out)
+			for i, v := range out {
+				d.coeffs[i>>2][i&3][0] = v
+				if v != 0 {
+					d.nzRows[i>>2] |= 1 << (i & 3)
+				}
+			}
+		}
+		typ, first = typeI16AC, 1
+	}
+	for by := range 4 {
+		for bx := range 4 {
+			nz := d.readBlock(r, typ, top[bx]+left[by], &q.y1, first, &d.coeffs[by][bx])
+			top[bx], left[by] = nz, nz
+			d.nzRows[by] |= nz << bx
+		}
+		any |= d.nzRows[by]
+	}
+	for c := 0; c < 4; c += 2 {
+		for by := range 2 {
+			for bx := range 2 {
+				nz := d.readBlock(r, typeChroma, top[4+c+bx]+left[4+c+by], &q.uv, 0, &d.coeffs[4+by][c+bx])
+				top[4+c+bx], left[4+c+by] = nz, nz
+				d.nzRows[4+by] |= nz << (c + bx)
+				any |= nz
+			}
+		}
+	}
+	mb.filter.inner = mb.is4x4 || any != 0
+}
+
+// readBlock returns whether the block has any tokens but the end of block.
+func (d *decoder) readBlock(r *boolReader, typ int, ctx uint8, q *[2]int32, n int, out *block) uint8 {
+	probs := &d.probs[typ]
+	p := &probs[bands[n]&7][ctx]
+	if !r.get(p[0]) {
+		return 0
+	}
+	for {
+		for !r.get(p[1]) {
+			n++
+			if n == 16 {
+				return 1
+			}
+			p = &probs[bands[n]&7][0]
+		}
+		v := int32(1)
+		next := &probs[bands[n+1]&7]
+		if !r.get(p[2]) {
+			p = &next[1]
+		} else {
+			v = readLarge(r, p)
+			p = &next[2]
+		}
+		if r.get(128) {
+			v = -v
+		}
+		out[zigzag[n&15]] = int16(v * q[min(n, 1)])
+		n++
+		if n == 16 || !r.get(p[0]) {
+			return 1
+		}
+	}
+}
+
+func readLarge(r *boolReader, p *[probsPerContext]uint8) int32 {
+	bit := func(prob uint8) int32 {
+		if r.get(prob) {
+			return 1
+		}
+		return 0
+	}
+	if !r.get(p[3]) {
+		if !r.get(p[4]) {
+			return 2
+		}
+		return 3 + bit(p[5])
+	}
+	if !r.get(p[6]) {
+		if !r.get(p[7]) {
+			return 5 + bit(159)
+		}
+		return 7 + 2*bit(165) + bit(145)
+	}
+	var extra []uint8
+	base := int32(3)
+	if !r.get(p[8]) {
+		if !r.get(p[9]) {
+			base, extra = base+8, extraBits3
+		} else {
+			base, extra = base+8<<1, extraBits4
+		}
+	} else if !r.get(p[10]) {
+		base, extra = base+8<<2, extraBits5
+	} else {
+		base, extra = base+8<<3, extraBits6
+	}
+	v := int32(0)
+	for _, prob := range extra {
+		v = v<<1 | bit(prob)
+	}
+	return base + v
+}
+
+// topRow holds unfiltered samples above the current row of macroblocks.
+type topRow struct {
+	y, u, v []byte
+	left    [3]byte // the corner samples of Y, U and V
+}
+
+func newTopRow(mbW int) *topRow {
+	return &topRow{y: make([]byte, 16*mbW), u: make([]byte, 8*mbW), v: make([]byte, 8*mbW)}
+}
+
+// reconstruct predicts a macroblock, adds the residuals and stores it.
+func (d *decoder) reconstruct(x, y int, top *topRow) {
+	mb := &d.mbs[x]
+	out := d.work[:]
+	stY := d.pic.Stride()
+	stC := stY / 2
+	oY, oC := 16*(y*stY+x), 8*(y*stC+x)
+
+	var topY, topU, topV, leftY, leftU, leftV []byte
+	var ly [16]byte
+	var lu, lv [8]byte
+	cornerY, cornerU, cornerV := byte(127), byte(127), byte(127)
+	if y > 0 {
+		topY, topU, topV = top.y[16*x:][:16], top.u[8*x:][:8], top.v[8*x:][:8]
+		cornerY, cornerU, cornerV = 129, 129, 129
+	}
+	if x > 0 {
+		// The macroblock to the left is still in the picture, unfiltered.
+		for i := range ly {
+			ly[i] = d.pic.Y[oY+i*stY-1]
+		}
+		for i := range lu {
+			lu[i], lv[i] = d.pic.U[oC+i*stC-1], d.pic.V[oC+i*stC-1]
+		}
+		leftY, leftU, leftV = ly[:], lu[:], lv[:]
+		if y > 0 {
+			cornerY, cornerU, cornerV = top.left[0], top.left[1], top.left[2]
+		}
+	}
+
+	if mb.is4x4 {
+		d.predictBlocks(mb, x, top, topY, leftY, cornerY)
+	} else {
+		predictMode(out, topY, leftY, cornerY, 16, int(mb.modes[0]))
+		for i, nz := range d.nzRows[:4] {
+			if nz != 0 {
+				row := out[4*i*stride:]
+				dsp.InverseDCT4(row, &d.coeffs[i], row)
+			}
+		}
+	}
+	predictMode(out[offU:], topU, leftU, cornerU, 8, int(mb.modeUV))
+	predictMode(out[offV:], topV, leftV, cornerV, 8, int(mb.modeUV))
+	for i, nz := range d.nzRows[4:] {
+		if nz != 0 {
+			row := out[4*i*stride+offU:]
+			dsp.InverseDCT4(row, &d.coeffs[4+i], row)
+		}
+	}
+
+	top.left = [3]byte{top.y[16*x+15], top.u[8*x+7], top.v[8*x+7]}
+	for i := range 16 {
+		copy(d.pic.Y[oY+i*stY:][:16], out[i*stride:])
+	}
+	for i := range 8 {
+		copy(d.pic.U[oC+i*stC:][:8], out[i*stride+offU:])
+		copy(d.pic.V[oC+i*stC:][:8], out[i*stride+offV:])
+	}
+	copy(top.y[16*x:][:16], out[15*stride:])
+	copy(top.u[8*x:][:8], out[7*stride+offU:])
+	copy(top.v[8*x:][:8], out[7*stride+offV:])
+}
+
+// predictBlocks reconstructs luma with a mode for each 4x4 block.
+func (d *decoder) predictBlocks(mb *decodedMB, x int, top *topRow, topY, leftY []byte, corner byte) {
+	var b i4Border
+	b.init(topY, leftY, corner)
+	if topY != nil && x+1 < d.mbW {
+		copy(b[33:], top.y[16*(x+1):][:4])
+	}
+	out := d.work[:]
+	var s smoother
+	for i, mode := range mb.modes {
+		border := b.block(i)
+		if mode > modeTM {
+			s.init(border)
+		}
+		p := out[4*(i>>2)*stride+4*(i&3):]
+		predict4(p, border, &s, int(mode))
+		if d.nzRows[i>>2]>>(i&3)&1 != 0 {
+			dsp.InverseDCT(p, &d.coeffs[i>>2][i&3])
+		}
+		b.update(i, p)
+	}
+}

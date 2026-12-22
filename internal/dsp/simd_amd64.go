@@ -1,0 +1,82 @@
+//go:build go1.28
+
+package dsp
+
+import "simd/archsimd"
+
+var useSIMD = archsimd.X86.AVX2()
+
+// transpose4x4 transposes the two 4x4 matrices held side by side in the rows.
+func transpose4x4(r0, r1, r2, r3 archsimd.Int16x8) (c0, c1, c2, c3 archsimd.Int16x8) {
+	a := r0.InterleaveLo(r1).ToBits().ReshapeToUint32s()
+	b := r2.InterleaveLo(r3).ToBits().ReshapeToUint32s()
+	c := r0.InterleaveHi(r1).ToBits().ReshapeToUint32s()
+	d := r2.InterleaveHi(r3).ToBits().ReshapeToUint32s()
+	a01 := a.InterleaveLo(b).ReshapeToUint64s()
+	a23 := a.InterleaveHi(b).ReshapeToUint64s()
+	b01 := c.InterleaveLo(d).ReshapeToUint64s()
+	b23 := c.InterleaveHi(d).ReshapeToUint64s()
+	c0 = a01.InterleaveLo(b01).ReshapeToUint16s().BitsToInt16()
+	c1 = a01.InterleaveHi(b01).ReshapeToUint16s().BitsToInt16()
+	c2 = a23.InterleaveLo(b23).ReshapeToUint16s().BitsToInt16()
+	c3 = a23.InterleaveHi(b23).ReshapeToUint16s().BitsToInt16()
+	return
+}
+
+// mulAdd2 returns a*ka + b*kb in 32 bits, low and high halves.
+func mulAdd2(a, ka, b, kb archsimd.Int16x8) (lo, hi archsimd.Int32x4) {
+	k := ka.InterleaveLo(kb)
+	return a.InterleaveLo(b).DotProductPairs(k), a.InterleaveHi(b).DotProductPairs(k)
+}
+
+// narrow packs values that fit in 16 bits.
+func narrow(lo, hi archsimd.Int32x4) archsimd.Int16x8 { return lo.ConcatSaturateToInt16(hi) }
+
+// high16 returns the high halves of the 32-bit elements.
+func high16(lo, hi archsimd.Uint32x4) archsimd.Uint16x8 {
+	return lo.ShiftAllRight(16).BitsToInt32().ConcatSaturateToUint16(hi.ShiftAllRight(16).BitsToInt32())
+}
+
+func lookup(v, idx archsimd.Uint8x16) archsimd.Uint8x16 { return v.LookupModOrZero(idx.BitsToInt8()) }
+
+// mulHigh returns the high halves of the signed products.
+func mulHigh(a, k archsimd.Int16x8) archsimd.Int16x8 {
+	var zero archsimd.Int16x8
+	k = k.InterleaveLo(zero)
+	lo := a.InterleaveLo(zero).DotProductPairs(k).ShiftAllRight(16)
+	hi := a.InterleaveHi(zero).DotProductPairs(k).ShiftAllRight(16)
+	return lo.ConcatSaturateToInt16(hi)
+}
+
+// mulAddHigh returns the high halves of a*k + {b0, b1}, computed in 32 bits.
+func mulAddHigh(a, k archsimd.Uint16x8, b0, b1 archsimd.Uint32x4) archsimd.Uint16x8 {
+	return high16(a.ExtendToUint32().Mul(k.ExtendToUint32()).Add(b0),
+		a.HiToLo().ExtendToUint32().Mul(k.HiToLo().ExtendToUint32()).Add(b1))
+}
+
+func sse16SIMD(a, b []byte, rows int) int {
+	if rows <= 0 || rows > 16 {
+		panic("dsp: bad row count")
+	}
+	n := (rows-1)*Stride + 16
+	a, b = a[:n], b[:n]
+	var zero archsimd.Uint8x32
+	var sum archsimd.Int32x8
+	for len(a) >= 16 && len(b) >= 16 {
+		p := zero.SetLo(archsimd.LoadUint8x16Array((*[16]byte)(a))).ExtendToUint16()
+		q := zero.SetLo(archsimd.LoadUint8x16Array((*[16]byte)(b))).ExtendToUint16()
+		d := p.Sub(q).BitsToInt16()
+		sum = sum.Add(d.DotProductPairs(d))
+		if len(a) < Stride || len(b) < Stride {
+			break
+		}
+		a, b = a[Stride:], b[Stride:]
+	}
+	return int(sum.ReduceSum())
+}
+
+// shiftRight3 makes up for the lack of a shift of bytes.
+func shiftRight3(v archsimd.Int8x16) archsimd.Int8x16 {
+	u := v.ToBits().Xor(archsimd.BroadcastUint8x16(0x80)).ReshapeToUint16s().ShiftAllRight(3).ReshapeToUint8s()
+	return u.And(archsimd.BroadcastUint8x16(0x1f)).BitsToInt8().Sub(archsimd.BroadcastInt8x16(16))
+}

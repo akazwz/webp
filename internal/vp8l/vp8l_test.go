@@ -1,0 +1,80 @@
+package vp8l
+
+import (
+	"math/rand/v2"
+	"slices"
+	"testing"
+)
+
+// testImages returns images that exercise different transforms.
+func testImages(r *rand.Rand) map[string]func(x, y int) uint32 {
+	noise := func() uint32 { return r.Uint32() }
+	return map[string]func(x, y int) uint32{
+		"solid":   func(x, y int) uint32 { return 0x80123456 },
+		"noise":   func(x, y int) uint32 { return noise() },
+		"two":     func(x, y int) uint32 { return black | noise()&1*0xffffff },
+		"four":    func(x, y int) uint32 { return black | noise()&3*0x40 },
+		"palette": func(x, y int) uint32 { return noise() & 0xc0c0c000 },
+		"gradient": func(x, y int) uint32 {
+			return black | uint32(x*3+int(noise()&3))&255<<16 | uint32(y*2)&255<<8 | uint32(x+y)&255
+		},
+		"pattern": func(x, y int) uint32 { return black | uint32(x%7*y%11)*0x070503 },
+		"alpha":   func(x, y int) uint32 { return uint32(x*y)<<24 | noise()&0x070707 },
+	}
+}
+
+func TestRoundTrip(t *testing.T) {
+	r := rand.New(rand.NewPCG(1, 2))
+	sizes := [][2]int{{1, 1}, {2, 1}, {1, 5}, {3, 3}, {17, 9}, {64, 64}, {131, 77}, {5, 400}, {1000, 3}}
+	for name, f := range testImages(r) {
+		for _, s := range sizes {
+			w, h := s[0], s[1]
+			pix := make([]uint32, w*h)
+			for i := range pix {
+				pix[i] = f(i%w, i/w)
+			}
+			for effort := EffortFast; effort <= EffortBest; effort++ {
+				data := Encode(pix, w, h, effort)
+				got, c, err := Decode(data)
+				if err != nil {
+					t.Fatalf("%s %dx%d effort %d: %v", name, w, h, effort, err)
+				}
+				if c.Width != w || c.Height != h || !slices.Equal(got, pix) {
+					t.Fatalf("%s %dx%d effort %d: pixels differ", name, w, h, effort)
+				}
+			}
+		}
+	}
+}
+
+func TestDistanceCodes(t *testing.T) {
+	for _, width := range []int{1, 2, 7, 8, 9, 16, 100} {
+		for d := 1; d < 3000; d++ {
+			if got := distanceFromCode(distanceToCode(d, width), width); got != d {
+				t.Fatalf("width %d: distance %d became %d", width, d, got)
+			}
+		}
+	}
+}
+
+func TestCodeLengths(t *testing.T) {
+	// Fibonacci counts give the deepest trees.
+	counts := make([]uint32, 40)
+	a, b := uint32(1), uint32(1)
+	for i := range counts {
+		counts[i] = a
+		a, b = b, a+b
+	}
+	for _, limit := range []int{7, 15} {
+		space := 0
+		for _, n := range codeLengths(counts, limit) {
+			if n == 0 || int(n) > limit {
+				t.Fatalf("limit %d: length %d", limit, n)
+			}
+			space += 1 << (limit - int(n))
+		}
+		if space != 1<<limit {
+			t.Errorf("limit %d: incomplete code", limit)
+		}
+	}
+}

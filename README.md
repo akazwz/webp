@@ -1,0 +1,49 @@
+# webp
+
+A WebP encoder and decoder in pure Go: no cgo, no assembly, no dependencies.
+
+- Lossy and lossless encoding, with or without transparency
+- Decoding of all still images; importing the package registers it with `image.Decode`
+- SIMD on arm64 and amd64 (AVX2) when built with Go 1.28 or later. Go 1.27 and other architectures run scalar code with the same results.
+
+## Usage
+
+```go
+err := webp.Encode(w, img, nil)                           // lossy, quality 75
+err = webp.Encode(w, img, &webp.Options{Quality: 90})
+err = webp.Encode(w, img, &webp.Options{Lossless: true})
+
+img, err := webp.Decode(r)
+```
+
+`Options.Compression` trades speed for size: `BestSpeed`, `DefaultCompression` or `BestCompression`.
+
+`Decode` returns `*image.YCbCr` for lossy images, `*image.NYCbCrA` if they have transparency, and `*image.NRGBA` for lossless ones.
+
+## Limitations
+
+- Animations are not supported.
+- `Encode` does not write metadata such as EXIF and ICC profiles, and `Decode` skips it.
+- Images can be up to 16383 pixels wide and high.
+
+## Development
+
+[mise](https://mise.jdx.dev) installs Go and the libwebp tools, and runs the tasks in `mise.toml`:
+
+```sh
+mise install
+mise run check                 # lint and test on all targets
+mise run bench                 # speed of this library
+mise run compare [images...]   # size, quality and speed next to libwebp
+mise run fuzz
+```
+
+Plain `go test ./...` works too. It skips the tests against libwebp if `dwebp` is not installed.
+
+## Acknowledgements
+
+Parts of the encoder's algorithms and its cost tables are based on [libwebp](https://chromium.googlesource.com/webm/libwebp), Google's WebP library.
+
+## License
+
+BSD 3-Clause, see [LICENSE](LICENSE). The license of libwebp is in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).

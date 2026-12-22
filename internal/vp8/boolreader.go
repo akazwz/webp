@@ -1,0 +1,92 @@
+package vp8
+
+import (
+	"encoding/binary"
+	"math/bits"
+)
+
+// A boolReader decodes what a boolWriter wrote. Beyond the data it reads
+// zeros.
+type boolReader struct {
+	data  []byte
+	pos   int
+	value uint64 // the bits that follow, starting at bit 63
+	n     int    // valid bits in value beyond the leading eight; may be negative
+	size  uint32 // width of the interval, 128 to 255
+}
+
+func newBoolReader(data []byte) boolReader {
+	return boolReader{data: data, size: 255, n: -8}
+}
+
+func (r *boolReader) fill() {
+	if r.pos+8 <= len(r.data) {
+		// Load whole bytes behind the valid ones.
+		r.value |= binary.BigEndian.Uint64(r.data[r.pos:]) >> uint(r.n+8)
+		k := (56 - r.n) >> 3
+		r.pos += k
+		r.n += 8 * k
+		// Drop the bits of the partial byte.
+		r.value &^= 1<<uint(56-r.n) - 1
+		return
+	}
+	for ; r.n <= 48; r.n += 8 {
+		if r.pos < len(r.data) {
+			r.value |= uint64(r.data[r.pos]) << uint(48-r.n)
+		}
+		r.pos++
+	}
+}
+
+func (r *boolReader) get(prob uint8) bool {
+	if r.n < 0 {
+		r.fill()
+	}
+	split := 1 + (r.size-1)*uint32(prob)>>8
+	top := uint64(split) << 56
+	bit := r.value >= top
+	if bit {
+		r.value -= top
+		r.size -= split
+	} else {
+		r.size = split
+	}
+	shift := bits.LeadingZeros8(uint8(r.size))
+	r.size <<= uint(shift)
+	r.value <<= uint(shift)
+	r.n -= shift
+	return bit
+}
+
+func (r *boolReader) flag() bool { return r.get(128) }
+
+func (r *boolReader) uint(n int) int {
+	v := 0
+	for ; n > 0; n-- {
+		v <<= 1
+		if r.get(128) {
+			v |= 1
+		}
+	}
+	return v
+}
+
+// signed reads a magnitude followed by a sign.
+func (r *boolReader) signed(n int) int {
+	v := r.uint(n)
+	if r.flag() {
+		return -v
+	}
+	return v
+}
+
+// flagged reads a value written by putFlagged.
+func (r *boolReader) flagged(n int) int {
+	if !r.flag() {
+		return 0
+	}
+	return r.signed(n)
+}
+
+// overrun reports whether bits beyond the data were needed.
+func (r *boolReader) overrun() bool { return r.pos-(r.n+8)>>3 > len(r.data) }

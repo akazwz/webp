@@ -1,0 +1,375 @@
+package webp
+
+import (
+	"bytes"
+	"errors"
+	"hash/crc32"
+	"image"
+	"image/color"
+	"image/draw"
+	"io"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+
+	"webp/internal/testimage"
+)
+
+func encode(t testing.TB, m image.Image, o *Options) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	if err := Encode(&b, m, o); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+func decode(t testing.TB, data []byte) image.Image {
+	t.Helper()
+	m, err := Decode(bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+var levels = []CompressionLevel{BestSpeed, DefaultCompression, BestCompression}
+
+func TestLossy(t *testing.T) {
+	t.Parallel()
+	m := testimage.Photo(260, 180)
+	for _, level := range levels {
+		size, quality := 0, 0.0
+		for _, q := range []int{10, 50, 75, 100} {
+			data := encode(t, m, &Options{Quality: q, Compression: level})
+			got := decode(t, data)
+			if _, ok := got.(*image.YCbCr); !ok || got.Bounds() != m.Bounds() {
+				t.Fatalf("got %T %v", got, got.Bounds())
+			}
+			p := testimage.PSNR(m, got)
+			t.Logf("level %d quality %d: %d bytes, %.2f dB", level, q, len(data), p)
+			if len(data) <= size || p <= quality {
+				t.Errorf("level %d quality %d: %d bytes, %.2f dB is not above %d bytes, %.2f dB", level, q, len(data), p, size, quality)
+			}
+			size, quality = len(data), p
+		}
+	}
+}
+
+func TestLossless(t *testing.T) {
+	t.Parallel()
+	m := testimage.WithAlpha(testimage.Photo(150, 110))
+	for _, level := range levels {
+		got, ok := decode(t, encode(t, m, &Options{Lossless: true, Compression: level})).(*image.NRGBA)
+		if !ok || got.Bounds() != m.Bounds() || !bytes.Equal(got.Pix, m.Pix) {
+			t.Errorf("level %d: image differs", level)
+		}
+	}
+}
+
+func TestAlpha(t *testing.T) {
+	t.Parallel()
+	m := testimage.WithAlpha(testimage.Photo(150, 110))
+	for _, level := range levels {
+		data := encode(t, m, &Options{Compression: level})
+		got, ok := decode(t, data).(*image.NYCbCrA)
+		if !ok {
+			t.Fatal("no alpha")
+		}
+		for y := range 110 {
+			for x := range 150 {
+				if a, b := got.NYCbCrAAt(x, y).A, m.NRGBAAt(x, y).A; a != b {
+					t.Fatalf("level %d: alpha at %d,%d is %d, want %d", level, x, y, a, b)
+				}
+			}
+		}
+		if p := testimage.PSNR(m, got); p < 28 {
+			t.Errorf("level %d: %.2f dB", level, p)
+		}
+	}
+}
+
+func TestSizes(t *testing.T) {
+	t.Parallel()
+	src := testimage.WithAlpha(testimage.Photo(64, 64))
+	for _, w := range []int{1, 2, 3, 15, 16, 17, 33} {
+		for _, h := range []int{1, 2, 5, 16, 31} {
+			for _, o := range []Options{{}, {Lossless: true}, {Quality: 100, Compression: BestCompression}, {Compression: BestSpeed}} {
+				m := src.SubImage(image.Rect(20, 11, 20+w, 11+h))
+				data := encode(t, m, &o)
+				got := decode(t, data)
+				if got.Bounds() != image.Rect(0, 0, w, h) {
+					t.Fatalf("%dx%d: got %v", w, h, got.Bounds())
+				}
+				c, format, err := image.DecodeConfig(bytes.NewReader(data))
+				if err != nil || format != "webp" || c.Width != w || c.Height != h {
+					t.Fatalf("%dx%d: config %v %q %v", w, h, c, format, err)
+				}
+				if c.ColorModel.Convert(got.At(0, 0)) != got.At(0, 0) {
+					t.Fatalf("%dx%d: wrong color model", w, h)
+				}
+			}
+		}
+	}
+}
+
+// opaque hides the concrete type of an image.
+type opaque struct{ image.Image }
+
+func TestImageTypes(t *testing.T) {
+	t.Parallel()
+	r := image.Rect(-3, 5, 60, 50)
+	src := testimage.Photo(80, 80)
+	alpha := testimage.WithAlpha(src)
+	images := []draw.Image{
+		image.NewNRGBA(r), image.NewRGBA(r), image.NewGray(r), image.NewGray16(r), image.NewNRGBA64(r), image.NewRGBA64(r),
+		image.NewPaletted(r, color.Palette{color.Black, color.White, color.NRGBA{200, 30, 40, 128}, color.Transparent}),
+	}
+	for _, m := range images {
+		draw.Draw(m, r, alpha, image.Point{}, draw.Src)
+		for _, m := range []image.Image{m, m.(interface {
+			SubImage(image.Rectangle) image.Image
+		}).SubImage(image.Rect(2, 7, 41, 38))} {
+			a, b := encode(t, m, &Options{Lossless: true}), encode(t, opaque{m}, &Options{Lossless: true})
+			if !bytes.Equal(a, b) {
+				t.Errorf("%T: fast path differs", m)
+			}
+			got := decode(t, a)
+			for y := range m.Bounds().Dy() {
+				for x := range m.Bounds().Dx() {
+					want := color.NRGBAModel.Convert(m.At(m.Bounds().Min.X+x, m.Bounds().Min.Y+y))
+					if got.At(x, y) != want {
+						t.Fatalf("%T: pixel %d,%d is %v, want %v", m, x, y, got.At(x, y), want)
+					}
+				}
+			}
+			if a, b := encode(t, m, nil), encode(t, opaque{m}, nil); !bytes.Equal(a, b) {
+				t.Errorf("%T: lossy fast path differs", m)
+			}
+		}
+	}
+}
+
+func TestYCbCr(t *testing.T) {
+	t.Parallel()
+	first := decode(t, encode(t, testimage.Photo(121, 83), &Options{Quality: 90})).(*image.YCbCr)
+	for _, ratio := range []image.YCbCrSubsampleRatio{image.YCbCrSubsampleRatio444, image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420} {
+		m := image.NewYCbCr(image.Rect(1, 1, 100, 71), ratio)
+		for y := 1; y < 71; y++ {
+			for x := 1; x < 100; x++ {
+				c := first.YCbCrAt(x, y)
+				m.Y[m.YOffset(x, y)], m.Cb[m.COffset(x, y)], m.Cr[m.COffset(x, y)] = c.Y, c.Cb, c.Cr
+			}
+		}
+		// The odd origin shifts chroma by half a sample, so compare luma.
+		got := decode(t, encode(t, m, &Options{Quality: 95})).(*image.YCbCr)
+		sum := 0
+		for y := range 70 {
+			for x := range 99 {
+				d := int(m.Y[m.YOffset(x+1, y+1)]) - int(got.Y[got.YOffset(x, y)])
+				sum += d * d
+			}
+		}
+		if mse := float64(sum) / (70 * 99); mse > 6 {
+			t.Errorf("%v: mean squared error of luma is %.1f", ratio, mse)
+		}
+	}
+	for i := range 256 {
+		v := min(max(i, 16), 235)
+		if limitedY[fullY[v]] != byte(v) {
+			t.Errorf("luma %d is not stable", v)
+		}
+		if v = min(max(i, 16), 240); limitedC[fullC[v]] != byte(v) {
+			t.Errorf("chroma %d is not stable", v)
+		}
+	}
+}
+
+func TestEncodeErrors(t *testing.T) {
+	t.Parallel()
+	m := testimage.Photo(4, 4)
+	for _, o := range []Options{{Quality: -1}, {Quality: 101}, {Compression: 7}} {
+		if Encode(io.Discard, m, &o) == nil {
+			t.Errorf("%+v: no error", o)
+		}
+	}
+	for _, r := range []image.Rectangle{{}, image.Rect(0, 0, MaxDimension+1, 1)} {
+		if Encode(io.Discard, image.NewGray(r), nil) == nil {
+			t.Errorf("%v: no error", r)
+		}
+	}
+}
+
+func TestDecodeErrors(t *testing.T) {
+	t.Parallel()
+	for _, o := range []*Options{nil, {Lossless: true}} {
+		data := encode(t, testimage.WithAlpha(testimage.Photo(40, 40)), o)
+		for n := range len(data) - 8 {
+			if _, err := Decode(bytes.NewReader(data[:n])); err == nil {
+				t.Fatalf("no error for the first %d of %d bytes", n, len(data))
+			} else if n > 0 && err == io.EOF {
+				t.Fatalf("EOF for the first %d bytes", n)
+			}
+		}
+	}
+	var u UnsupportedError
+	animated := "RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+	if _, err := Decode(strings.NewReader(animated)); !errors.As(err, &u) {
+		t.Errorf("animation: %v", err)
+	}
+}
+
+func TestMetadata(t *testing.T) {
+	t.Parallel()
+	image := encode(t, testimage.Photo(20, 20), nil)[containerHeader:]
+	var c container
+	c.add("VP8X", []byte{0x2c, 0, 0, 0, 19, 0, 0, 19, 0, 0})
+	c.add("ICCP", []byte("profile"))
+	c.buf = append(c.buf, image...)
+	c.add("EXIF", []byte("odd"))
+	if m := decode(t, c.bytes()); m.Bounds().Dx() != 20 {
+		t.Error(m.Bounds())
+	}
+}
+
+// TestSamples decodes files with features that Encode does not use. They were
+// made from testimage.Photo(101, 75) with libwebp, whose decoder gives the same results.
+func TestSamples(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name string
+		want uint32
+	}{
+		{"partitions", 0xcc1c0f5d},
+		{"simple-filter", 0xb98afeb0},
+		{"strong-filter", 0xc7b76200},
+		{"alpha-gradient", 0x9522f7be},
+		{"alpha-raw", 0x09f1faff},
+		{"alpha-lossy", 0xaf3467ab},
+		{"lossless", 0xa5f23a86},
+	} {
+		data, err := os.ReadFile("testdata/" + c.name + ".webp")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := checksum(decode(t, data)); got != c.want {
+			t.Errorf("%s: checksum %#08x, want %#08x", c.name, got, c.want)
+		}
+	}
+}
+
+func FuzzDecode(f *testing.F) {
+	m := testimage.WithAlpha(testimage.Photo(37, 29))
+	for _, o := range []Options{{}, {Quality: 5}, {Lossless: true}} {
+		f.Add(encode(f, m, &o))
+		f.Add(encode(f, testimage.Photo(20, 20), &o))
+	}
+	for _, name := range []string{"partitions", "simple-filter", "alpha-gradient"} {
+		data, err := os.ReadFile("testdata/" + name + ".webp")
+		if err != nil {
+			f.Fatal(err)
+		}
+		f.Add(data)
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		c, err := DecodeConfig(bytes.NewReader(data))
+		if err != nil || c.Width*c.Height > 1<<20 {
+			return
+		}
+		m, err := Decode(bytes.NewReader(data))
+		if err == nil && (m.Bounds().Dx() != c.Width || m.Bounds().Dy() != c.Height) {
+			t.Errorf("size %v, config %v", m.Bounds(), c)
+		}
+	})
+}
+
+func BenchmarkEncode(b *testing.B) {
+	m := testimage.Photo(1024, 768)
+	for _, c := range []struct {
+		name string
+		Options
+	}{
+		{"lossy/speed", Options{Compression: BestSpeed}},
+		{"lossy/default", Options{}},
+		{"lossy/best", Options{Compression: BestCompression}},
+		{"lossless/speed", Options{Lossless: true, Compression: BestSpeed}},
+		{"lossless/default", Options{Lossless: true}},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			b.SetBytes(int64(len(m.Pix)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := Encode(io.Discard, m, &c.Options); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkDecode(b *testing.B) {
+	m := testimage.Photo(1024, 768)
+	for _, c := range []struct {
+		name string
+		Options
+	}{{"lossy", Options{}}, {"lossless", Options{Lossless: true}}} {
+		data := encode(b, m, &c.Options)
+		b.Run(c.name, func(b *testing.B) {
+			b.SetBytes(int64(len(m.Pix)))
+			b.ReportAllocs()
+			for b.Loop() {
+				decode(b, data)
+			}
+		})
+	}
+}
+
+func checksum(m image.Image) uint32 {
+	h := crc32.NewIEEE()
+	b := m.Bounds()
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			switch c := m.At(x, y).(type) {
+			case color.NRGBA:
+				h.Write([]byte{c.R, c.G, c.B, c.A})
+			case color.YCbCr:
+				h.Write([]byte{c.Y, c.Cb, c.Cr})
+			case color.NYCbCrA:
+				h.Write([]byte{c.Y, c.Cb, c.Cr, c.A})
+			}
+		}
+	}
+	return h.Sum32()
+}
+
+func TestLongImages(t *testing.T) {
+	t.Parallel()
+	for _, r := range []image.Rectangle{image.Rect(0, 0, MaxDimension, 3), image.Rect(0, 0, 3, MaxDimension)} {
+		m := testimage.Photo(r.Dx(), r.Dy())
+		if got := decode(t, encode(t, m, &Options{Lossless: true})).(*image.NRGBA); !bytes.Equal(got.Pix, m.Pix) {
+			t.Errorf("%v: lossless image differs", r)
+		}
+		if got := decode(t, encode(t, m, nil)); got.Bounds() != r {
+			t.Errorf("%v: got %v", r, got.Bounds())
+		}
+	}
+}
+
+func TestConcurrentUse(t *testing.T) {
+	t.Parallel()
+	m := testimage.WithAlpha(testimage.Photo(90, 70))
+	for _, o := range []Options{{}, {Lossless: true}} {
+		want := encode(t, m, &o)
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				var b bytes.Buffer
+				if err := Encode(&b, m, &o); err != nil || !bytes.Equal(b.Bytes(), want) {
+					t.Error("results differ", err)
+				}
+			})
+		}
+		wg.Wait()
+	}
+}

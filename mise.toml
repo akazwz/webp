@@ -1,0 +1,46 @@
+[tools]
+# The first version is the default. The second is the oldest one supported, which
+# builds without SIMD.
+go = ["1.28rc1", "1.27.5"]
+# cwebp and dwebp, the reference for the tests and for `mise run compare`.
+"conda:libwebp" = "1.6.0"
+
+[tasks.lint]
+description = "Check formatting and vet for all targets"
+run = [
+  'test -z "$(gofmt -l . | tee /dev/stderr)"',
+  "go vet ./...",
+  "GOARCH=amd64 go vet ./...",
+]
+
+[tasks.test]
+description = "Run the tests, including those against libwebp"
+run = "go test ./..."
+
+[tasks."test:scalar"]
+description = "Run the tests with the oldest supported Go, without SIMD"
+run = "GOTOOLCHAIN=local mise exec go@1.27.5 -- go test ./..."
+
+[tasks."test:amd64"]
+description = "Run the tests for amd64 (needs Rosetta on a Mac with Apple silicon)"
+run = "GOARCH=amd64 go test ./..."
+
+[tasks."test:race"]
+description = "Run the public API tests with the race detector"
+run = "go test -race ."
+
+[tasks.check]
+description = "Run all checks"
+depends = ["lint", "test", "test:scalar", "test:amd64", "test:race"]
+
+[tasks.fuzz]
+description = "Fuzz the decoder for 30 seconds"
+run = "go test -run '^$' -fuzz FuzzDecode -fuzztime 30s -parallel 4 ."
+
+[tasks.bench]
+description = "Measure the speed of this library"
+run = "go test -run '^$' -bench . ."
+
+[tasks.compare]
+description = "Compare size, quality and speed with libwebp; takes image files as arguments"
+run = "go run ./internal/compare"

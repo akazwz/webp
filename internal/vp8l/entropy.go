@@ -1,0 +1,196 @@
+package vp8l
+
+import (
+	"math"
+	"math/bits"
+)
+
+// xlogx returns v*log2(v).
+func xlogx(v uint32) float32 {
+	if v < uint32(len(xlogxTable)) {
+		return xlogxTable[v]
+	}
+	// Interpolate the logarithm of the upper twelve bits.
+	shift := bits.Len32(v) - 12
+	m := v >> shift
+	rest := float32(v&(1<<shift-1)) / float32(v)
+	return float32(v) * (float32(shift) + xlogxTable[m&4095]/float32(m) + rest*(math.Log2E*(1+rest/2)))
+}
+
+var xlogxTable = func() (t [4096]float32) {
+	for i := 2; i < len(t); i++ {
+		t[i] = float32(float64(i) * math.Log2(float64(i)))
+	}
+	return
+}()
+
+// entropy returns the bits needed to code the counted symbols, without the
+// code itself.
+func entropy(counts []uint32) float32 {
+	var total uint32
+	var sum float32
+	for _, v := range counts {
+		if v != 0 {
+			total += v
+			sum += xlogx(v)
+		}
+	}
+	return xlogx(total) - sum
+}
+
+// combinedEntropy returns entropy(a) + entropy(a+b).
+func combinedEntropy(a, b *[256]uint32) float32 {
+	var totalA, totalB uint32
+	var sum float32
+	for i, v := range a {
+		w := b[i]
+		if v != 0 {
+			totalA += v
+			totalB += v + w
+			sum += xlogx(v) + xlogx(v+w)
+		} else if w != 0 {
+			totalB += w
+			sum += xlogx(w)
+		}
+	}
+	return xlogx(totalA) + xlogx(totalB) - sum
+}
+
+// codeCost estimates the bits of coding symbols with counts a+b, including
+// the prefix code. b may be nil.
+func codeCost(a, b []uint32) float32 {
+	var total, peak uint32
+	var sum float32
+	used, changes := 0, 0
+	previous := false
+	add := func(v uint32) {
+		if v == 0 {
+			if previous {
+				changes++
+			}
+			previous = false
+			return
+		}
+		if !previous {
+			changes++
+		}
+		previous = true
+		used++
+		total += v
+		peak = max(peak, v)
+		sum += xlogx(v)
+	}
+	if b == nil {
+		for _, v := range a {
+			add(v)
+		}
+	} else {
+		b = b[:len(a)]
+		for i, v := range a {
+			add(v + b[i])
+		}
+	}
+	switch used {
+	case 0, 1:
+		return 12
+	case 2:
+		return 20 + float32(total)
+	}
+	bits := xlogx(total) - sum
+	if 2*peak > total {
+		// The most frequent symbol takes one bit, not less. The other ones
+		// take one bit on top of a code of their own.
+		bits = float32(total) + xlogx(total-peak) - (sum - xlogx(peak))
+	}
+	return bits + 40 + 3.2*float32(used) + 2.5*float32(changes)
+}
+
+// A histogram counts the symbols of the five prefix codes. The green code
+// comes last because the color cache extends it.
+type histogram struct {
+	counts []uint32
+	cost   float32
+	parts  [5]float32
+}
+
+const (
+	histRed   = 0
+	histBlue  = 256
+	histAlpha = 512
+	histDist  = 768
+	histGreen = histDist + numDistanceCodes
+	histCache = histGreen + numLiterals + numLengthCodes
+)
+
+func histogramSize(cacheBits int) int {
+	if cacheBits == 0 {
+		return histCache
+	}
+	return histCache + 1<<cacheBits
+}
+
+func newHistogram(cacheBits int) *histogram {
+	return &histogram{counts: make([]uint32, histogramSize(cacheBits))}
+}
+
+var histogramParts = [5][2]int{
+	{histRed, histBlue}, {histBlue, histAlpha}, {histAlpha, histDist}, {histDist, histGreen}, {histGreen, 0},
+}
+
+func (h *histogram) part(i int) []uint32 {
+	r := histogramParts[i]
+	if r[1] == 0 {
+		return h.counts[r[0]:]
+	}
+	return h.counts[r[0]:r[1]]
+}
+
+func (h *histogram) updateCost() {
+	h.cost = 0
+	for i := range h.parts {
+		h.parts[i] = codeCost(h.part(i), nil)
+		h.cost += h.parts[i]
+	}
+}
+
+// mergedCost returns the cost of h and o together, or something larger than
+// limit once that is certain.
+func (h *histogram) mergedCost(o *histogram, limit float32) float32 {
+	cost := float32(0)
+	for i := range h.parts {
+		// Merging never makes a part cheaper than its costlier half.
+		cost += max(h.parts[i], o.parts[i]) * 0.99
+	}
+	for i := range h.parts {
+		if cost > limit {
+			return cost
+		}
+		cost += codeCost(h.part(i), o.part(i)) - max(h.parts[i], o.parts[i])*0.99
+	}
+	return cost
+}
+
+func (h *histogram) merge(o *histogram) {
+	for i, v := range o.counts {
+		h.counts[i] += v
+	}
+}
+
+// add counts a token.
+func (h *histogram) add(t token) {
+	c := h.counts
+	switch {
+	case t.n == 0:
+		c[histRed+t.v>>16&255]++
+		c[histBlue+t.v&255]++
+		c[histAlpha+t.v>>24]++
+		c[histGreen+t.v>>8&255]++
+	case t.n < 0:
+		c[histCache+t.v]++
+	default:
+		s, _, _ := prefixCode(int(t.n))
+		c[histGreen+numLiterals+s]++
+		s, _, _ = prefixCode(int(t.v))
+		c[histDist+s]++
+	}
+}
