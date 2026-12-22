@@ -39,7 +39,8 @@ cmake --build .cache/libwebp/build --target dwebp anim_dump -j 4
 
 [tasks.stress]
 description = "Compare many more random and damaged images with libwebp"
-run = "go test -run 'TestRandom|TestDamaged' -cases 4 -seed $(date +%s) ."
+usage = 'flag "--cases <n>" help="Multiple of the usual number of images" default="4"'
+run = "go test -run 'TestRandom|TestDamaged' -cases ${usage_cases?} -seed $(date +%s) ."
 
 [tasks.test]
 description = "Run the tests, including those against libwebp"

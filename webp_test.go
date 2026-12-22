@@ -347,6 +347,7 @@ func TestSamples(t *testing.T) {
 		{"partitions", 0xcc1c0f5d},
 		{"simple-filter", 0xb98afeb0},
 		{"strong-filter", 0xc7b76200},
+		{"filter-level", 0x7fc6acf7}, // a segment has a negative level
 		{"alpha-gradient", 0x9522f7be},
 		{"alpha-raw", 0x09f1faff},
 		{"alpha-lossy", 0xaf3467ab},

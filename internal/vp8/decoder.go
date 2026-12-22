@@ -252,7 +252,9 @@ func (d *decoder) header(rest []byte) error {
 			y2: [2]int32{2 * int32(dcTable[at(1, 127)]), max(int32(acTable[at(2, 127)])*155/100, 8)},
 			uv: [2]int32{int32(dcTable[at(3, 117)]), int32(acTable[at(4, 127)])},
 		}
-		f = clamp(f, 0, 63) + refDelta
+		// The reference decoder of RFC 6386 limits f to 63 before adding the
+		// deltas, too. libwebp does not, and images should look the same.
+		f += refDelta
 		d.filters[i] = [2]loopFilter{newLoopFilter(f, sharpness), newLoopFilter(f+modeDelta, sharpness)}
 	}
 	d.filtering = level != 0
