@@ -240,3 +240,95 @@ func TestLoopFiltersMatch(t *testing.T) {
 		}
 	}
 }
+
+func TestPredictionsMatch(t *testing.T) {
+	if !useSIMD {
+		t.Skip("no SIMD")
+	}
+	r := rand.New(rand.NewPCG(9, 10))
+	for range 50000 {
+		var b [16]byte
+		for i := range b {
+			b[i] = byte(r.IntN(256))
+			if r.IntN(3) == 0 {
+				b[i] = byte(r.IntN(2) * 255)
+			}
+		}
+		want, got := make([]byte, 8*Stride), make([]byte, 8*Stride)
+		predictAll4Scalar(want, &b)
+		predictAll4SIMD(got, &b)
+		for y := range 8 {
+			n := 32
+			if y >= 4 {
+				n = 8
+			}
+			if !bytes.Equal(want[y*Stride:][:n], got[y*Stride:][:n]) {
+				t.Fatalf("row %d differs for %v", y, b)
+			}
+		}
+		mode := r.IntN(numModes)
+		single := make([]byte, 4*Stride)
+		predict4SIMD(single, &b, mode)
+		for y := range 4 {
+			o := mode>>3*4*Stride + mode&7*4 + y*Stride
+			if !bytes.Equal(want[o:][:4], single[y*Stride:][:4]) {
+				t.Fatalf("mode %d differs for %v", mode, b)
+			}
+		}
+	}
+}
+
+func TestSingleInverseMatches(t *testing.T) {
+	if !useSIMD {
+		t.Skip("no SIMD")
+	}
+	r := rand.New(rand.NewPCG(11, 12))
+	for range 100000 {
+		var in Block
+		limit := []int{4, 200, maxNarrowCoeff, 32767}[r.IntN(4)]
+		for i := range in {
+			in[i] = int16(r.IntN(2*limit+1) - limit)
+		}
+		p := make([]byte, 4*Stride)
+		for i := range p {
+			p[i] = byte(r.IntN(256))
+		}
+		q := bytes.Clone(p)
+		inverseDCTScalar(p, &in, p)
+		inverseDCTSIMD(q, &in)
+		if !bytes.Equal(p, q) {
+			t.Fatalf("differs for %v", in)
+		}
+	}
+}
+
+func TestColorConversionsMatch(t *testing.T) {
+	var all [256]byte
+	for i := range all {
+		all[i] = byte(i)
+	}
+	y, c := all, all
+	ExpandLuma(y[:])
+	ExpandChroma(c[:])
+	if y != fullLuma || c != fullChroma {
+		t.Error("expansion to full range differs")
+	}
+	r := rand.New(rand.NewPCG(13, 14))
+	rgba := make([]byte, 4*16)
+	for range 100000 {
+		for i := range rgba {
+			rgba[i] = byte(r.IntN(256))
+			if r.IntN(4) == 0 {
+				rgba[i] = byte(r.IntN(2) * 255)
+			}
+		}
+		var got, want [16]byte
+		Luma(got[:], rgba)
+		for i := range want { // one pixel at a time takes the scalar path
+			Luma(want[i:i+1], rgba[4*i:])
+		}
+		if got != want {
+			t.Fatalf("luma differs for %v", rgba)
+		}
+	}
+}

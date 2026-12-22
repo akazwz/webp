@@ -63,10 +63,20 @@ func (h *coeffHistogram) add(src, pred []byte) {
 	var c [4]block
 	dsp.ForwardDCT4(src, pred, &c)
 	dsp.Bins4(&c)
+	// Separate counters avoid waiting for the previous increment, as most
+	// coefficients fall into the first bin.
+	var n [4][32]uint8
 	for i := range c {
-		for _, v := range c[i] {
-			h[v&31]++
+		for k := 0; k < 16; k += 4 {
+			v := (*[4]int16)(c[i][k:])
+			n[0][v[0]&31]++
+			n[1][v[1]&31]++
+			n[2][v[2]&31]++
+			n[3][v[3]&31]++
 		}
+	}
+	for i := range h {
+		h[i] += int(n[0][i]) + int(n[1][i]) + int(n[2][i]) + int(n[3][i])
 	}
 }
 

@@ -80,3 +80,17 @@ func sse16SIMD(a, b []byte, rows int) int {
 }
 
 func shiftRight3(v archsimd.Int8x16) archsimd.Int8x16 { return v.ShiftAllRight(3) }
+
+var maskWeights = [2][8]uint16{
+	{1 << 0, 1 << 1, 1 << 2, 1 << 3, 1 << 4, 1 << 5, 1 << 6, 1 << 7},
+	{1 << 8, 1 << 9, 1 << 10, 1 << 11, 1 << 12, 1 << 13, 1 << 14, 1 << 15},
+}
+
+// nonZeroMask returns a bit for each element.
+func nonZeroMask(lo, hi archsimd.Int16x8) uint16 {
+	var zero archsimd.Int16x8
+	w0, w1 := archsimd.LoadUint16x8Array(&maskWeights[0]), archsimd.LoadUint16x8Array(&maskWeights[1])
+	a := w0.AndNot(lo.Equal(zero).ToInt16x8().ToBits())
+	b := w1.AndNot(hi.Equal(zero).ToInt16x8().ToBits())
+	return a.Or(b).ReduceSum()
+}

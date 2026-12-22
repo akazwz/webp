@@ -73,30 +73,29 @@ func inverseDCTScalar(pred []byte, in *Block, dst []byte) {
 	}
 }
 
-func quantize4Scalar(coeffs, levels *[4]Block, m *Matrix) (nonZero uint32) {
+func quantize4Scalar(coeffs, levels *[4]Block, m *Matrix) (nonZero uint64) {
 	for b := range coeffs {
-		if Quantize(&coeffs[b], &levels[b], m) {
-			nonZero |= 1 << b
-		}
+		nonZero |= uint64(Quantize(&coeffs[b], &levels[b], m)) << (16 * b)
 	}
 	return nonZero
 }
 
 // Quantize is Quantize4 for a single block.
-func Quantize(in, out *Block, m *Matrix) bool {
-	var nz int32
+func Quantize(in, out *Block, m *Matrix) (nonZero uint16) {
 	for n, j := range zigzag {
 		j &= 15
 		v := int32(in[j])
 		s := v >> 31
 		mag := uint32((v^s)-s) + uint32(m.Sharpen[j])
 		l := min(int32((mag*uint32(m.IQ[j])+m.Bias[j])>>quantFix), maxLevel)
+		if l != 0 {
+			nonZero |= 1 << n
+		}
 		l = (l ^ s) - s
 		in[j] = int16(l * int32(m.Q[j]))
 		out[n] = int16(l)
-		nz |= l
 	}
-	return nz != 0
+	return nonZero
 }
 
 func texture4Scalar(p []byte, out *[4]int32) {
@@ -153,9 +152,6 @@ func sse4Scalar(a, b []byte, out *[4]int32) {
 	}
 }
 
-// InverseDCT adds the inverse transform of a single block to p.
-func InverseDCT(p []byte, in *Block) { inverseDCTScalar(p, in, p) }
-
 func absDiff(a, b byte) int32 {
 	d := int32(a) - int32(b)
 	return max(d, -d)
@@ -205,3 +201,33 @@ func bins4Scalar(c *[4]Block) {
 		}
 	}
 }
+
+// fullLuma and fullChroma map limited range samples to full range.
+var fullLuma, fullChroma = func() (y, c [256]uint8) {
+	for i := range y {
+		y[i] = uint8(min((max(i-16, 0)*255+109)/219, 255))
+		c[i] = uint8(min(max((i*255-128*(255-224)+112)/224, 0), 255))
+	}
+	return
+}()
+
+// Limited range samples convert to full range as
+//
+//	v' + (v'*scale+round)>>16 - offset, where v' = max(v-black, 0),
+//
+// with saturation. The chroma rounding has 64 more to round the tie at 16 up in
+// spite of the inexact scale.
+type expandConsts struct {
+	black         uint8
+	scale, offset uint16
+	round         uint32
+}
+
+var (
+	expandLumaConsts   = expandConsts{black: 16, scale: 10773, round: 1 << 15}
+	expandChromaConsts = expandConsts{scale: 9070, offset: 18, round: 18<<16 + 1<<15 - 128*9070 + 64}
+)
+
+// maxNarrowCoeff bounds the coefficients for which the inverse transform
+// cannot overflow 16 bits: each pass grows values by at most 1+1+1.307+0.541.
+const maxNarrowCoeff = 2200

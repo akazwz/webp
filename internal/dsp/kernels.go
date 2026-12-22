@@ -20,9 +20,9 @@ func InverseDCT4(pred []byte, in *[4]Block, dst []byte) {
 }
 
 // Quantize4 quantizes four blocks. It stores the levels in zigzag order,
-// replaces coeffs with the dequantized values, and returns a bit mask of the
-// blocks that have a non-zero level.
-func Quantize4(coeffs, levels *[4]Block, m *Matrix) (nonZero uint32) {
+// replaces the coefficients by what a decoder will see, and returns a mask of
+// the non-zero levels: 16 bits per block, starting with the first level.
+func Quantize4(coeffs, levels *[4]Block, m *Matrix) (nonZero uint64) {
 	if useSIMD {
 		return quantize4SIMD(coeffs, levels, m)
 	}
@@ -95,4 +95,70 @@ func Bins4(c *[4]Block) {
 		return
 	}
 	bins4Scalar(c)
+}
+
+// InverseDCT adds the inverse transform of a single block to p.
+func InverseDCT(p []byte, in *Block) {
+	if useSIMD {
+		inverseDCTSIMD(p, in)
+		return
+	}
+	inverseDCTScalar(p, in, p)
+}
+
+// Predict4 writes the prediction of a 4x4 block for one of the ten VP8 modes:
+// DC, TM, VE, HE, RD, VR, LD, VL, HD and HU. The border holds, in order, the
+// left samples from bottom to top, the corner, and eight samples above. The
+// last three bytes do not matter.
+func Predict4(dst []byte, border *[16]byte, mode int) {
+	if useSIMD {
+		predict4SIMD(dst, border, mode)
+		return
+	}
+	var s smoother
+	s.init(border)
+	predict4Scalar(dst, border, &s, mode)
+}
+
+// PredictAll4 writes all ten predictions, eight side by side and two below.
+// It may overwrite the two blocks after those.
+func PredictAll4(dst []byte, border *[16]byte) {
+	if useSIMD {
+		predictAll4SIMD(dst, border)
+		return
+	}
+	predictAll4Scalar(dst, border)
+}
+
+// ExpandLuma converts samples from limited range, 16 to 235, to full range.
+func ExpandLuma(p []byte) {
+	if useSIMD {
+		p = p[expandSIMD(p, &expandLumaConsts):]
+	}
+	for i, v := range p {
+		p[i] = fullLuma[v]
+	}
+}
+
+// ExpandChroma converts samples from limited range, 16 to 240, to full range.
+func ExpandChroma(p []byte) {
+	if useSIMD {
+		p = p[expandSIMD(p, &expandChromaConsts):]
+	}
+	for i, v := range p {
+		p[i] = fullChroma[v]
+	}
+}
+
+// Luma converts RGBA pixels to limited range BT.601 luma.
+func Luma(dst, rgba []byte) {
+	rgba = rgba[:4*len(dst)]
+	n := 0
+	if useSIMD {
+		n = lumaSIMD(dst, rgba)
+	}
+	for i := n; i < len(dst); i++ {
+		p := rgba[4*i:][:4]
+		dst[i] = byte((16839*uint32(p[0]) + 33059*uint32(p[1]) + 6420*uint32(p[2]) + 16<<16 + 1<<15) >> 16)
+	}
 }

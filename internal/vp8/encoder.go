@@ -6,6 +6,7 @@ package vp8
 
 import (
 	"errors"
+	"math/bits"
 
 	"webp/internal/dsp"
 )
@@ -328,8 +329,8 @@ func (e *encoder) record() {
 		return
 	}
 	e.tokens.reserve(25 * maxTokensPerBlock)
-	add := func(typ, first int, t, l *uint8, levels *block) {
-		last := lastNonZero(levels)
+	add := func(typ, first int, t, l *uint8, levels *block, nonZero uint16) {
+		last := bits.Len16(nonZero) - 1
 		e.tokens.addBlock(typ, first, int(*t+*l), levels, last)
 		nz := uint8(0)
 		if last >= first {
@@ -339,18 +340,18 @@ func (e *encoder) record() {
 	}
 	typ, first := typeI4, 0
 	if !mb.is4x4 {
-		add(typeI16DC, 0, &top[contextDC], &left[contextDC], &s.dc)
+		add(typeI16DC, 0, &top[contextDC], &left[contextDC], &s.dc, s.dcMask)
 		typ, first = typeI16AC, 1
 	}
 	for y := range s.luma {
 		for x := range s.luma[y] {
-			add(typ, first, &top[x], &left[y], &s.luma[y][x])
+			add(typ, first, &top[x], &left[y], &s.luma[y][x], uint16(s.lumaMask[y]>>(16*x)))
 		}
 	}
 	for c := 0; c < 4; c += 2 {
 		for y := 0; y < 2; y++ {
 			for x := 0; x < 2; x++ {
-				add(typeChroma, 0, &top[4+c+x], &left[4+c+y], &s.chroma[y][c+x])
+				add(typeChroma, 0, &top[4+c+x], &left[4+c+y], &s.chroma[y][c+x], uint16(s.chromaMask[y]>>(16*(c+x))))
 			}
 		}
 	}

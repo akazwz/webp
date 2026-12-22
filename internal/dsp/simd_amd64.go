@@ -80,3 +80,11 @@ func shiftRight3(v archsimd.Int8x16) archsimd.Int8x16 {
 	u := v.ToBits().Xor(archsimd.BroadcastUint8x16(0x80)).ReshapeToUint16s().ShiftAllRight(3).ReshapeToUint8s()
 	return u.And(archsimd.BroadcastUint8x16(0x1f)).BitsToInt8().Sub(archsimd.BroadcastInt8x16(16))
 }
+
+// nonZeroMask returns a bit for each element. It narrows them first, as masks of
+// 16-bit elements convert to bits only with AVX-512.
+func nonZeroMask(lo, hi archsimd.Int16x8) uint16 {
+	var zero archsimd.Uint8x16
+	l, h := lo.SaturateToInt8().ToBits(), hi.SaturateToInt8().ToBits()
+	return ^joinHalves(l, h).Equal(zero).ToBits()
+}

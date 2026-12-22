@@ -9,9 +9,9 @@ var trellisWeights = [16]int64{30, 27, 19, 11, 27, 24, 17, 10, 19, 17, 12, 8, 11
 
 // trellis quantizes a block like dsp.Quantize, but searches the levels with
 // the best balance of rate and distortion. For each coefficient it considers
-// the levels just below and above the exact quotient. The result is one if any
-// level is non-zero.
-func (e *encoder) trellis(in, out *block, ctx, typ int, m *dsp.Matrix, lambda int64) uint8 {
+// the levels just below and above the exact quotient. The result is the
+// mask of non-zero levels.
+func (e *encoder) trellis(in, out *block, ctx, typ int, m *dsp.Matrix, lambda int64) uint16 {
 	first := 0
 	if typ == typeI16AC {
 		first = 1
@@ -97,12 +97,14 @@ func (e *encoder) trellis(in, out *block, ctx, typ int, m *dsp.Matrix, lambda in
 		return 0
 	}
 	nodes[bestN][bestM].prev = bestPrev
-	nz := int16(0)
+	mask := uint16(0)
 	for n, k := bestN, uint8(bestM); n >= first; n-- {
 		nd := nodes[n][k&1]
 		j := zigzag[n]
 		level := nd.level
-		nz |= level
+		if level != 0 {
+			mask |= 1 << n
+		}
 		if src[j] < 0 {
 			level = -level
 		}
@@ -110,8 +112,5 @@ func (e *encoder) trellis(in, out *block, ctx, typ int, m *dsp.Matrix, lambda in
 		in[j] = level * int16(m.Q[j])
 		k = nd.prev
 	}
-	if nz == 0 {
-		return 0
-	}
-	return 1
+	return mask
 }

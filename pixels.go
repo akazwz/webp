@@ -7,6 +7,7 @@ import (
 	"math"
 	"sync"
 
+	"webp/internal/dsp"
 	"webp/internal/vp8"
 )
 
@@ -93,12 +94,8 @@ var gammaTables = sync.OnceValue(func() *struct {
 	return t
 })
 
-// BT.601 limited range conversion with 16 fractional bits; chroma takes
-// samples that are four times too large.
-func luma(r, g, b int) byte {
-	return byte((16839*r + 33059*g + 6420*b + 16<<16 + 1<<15) >> 16)
-}
-
+// chroma converts to limited range BT.601. It takes samples that are four times
+// too large.
 func chroma(r, g, b int) (u, v byte) {
 	const round = 128<<18 + 1<<17
 	return byte((-9719*r - 19081*g + 28800*b + round) >> 18),
@@ -142,10 +139,7 @@ func newPicture(m image.Image) (*vp8.Picture, []byte) {
 				break
 			}
 			out := p.Y[(y+i)*stride:][:w]
-			for x := range out {
-				q := row[4*x:][:4]
-				out[x] = luma(int(q[0]), int(q[1]), int(q[2]))
-			}
+			dsp.Luma(out, row)
 			if alpha != nil {
 				a := alpha[(y+i)*w:][:w]
 				for x := range a {
@@ -206,14 +200,11 @@ func packedPixels(m image.Image) []uint32 {
 
 // WebP uses the limited range of BT.601 (luma 16 to 235, chroma 16 to 240),
 // while the image package uses the full range, like JPEG. These tables convert
-// samples between the two. Going from limited to full range and back changes
-// nothing.
-var limitedY, limitedC, fullY, fullC = func() (ly, lc, fy, fc [256]byte) {
+// from full to limited range. They undo dsp.ExpandLuma and dsp.ExpandChroma.
+var limitedY, limitedC = func() (ly, lc [256]byte) {
 	for i := range ly {
 		ly[i] = byte(16 + (i*219+127)/255)
 		lc[i] = byte((i*224 + 128*(255-224) + 127) / 255)
-		fy[i] = byte(min((max(i-16, 0)*255+109)/219, 255))
-		fc[i] = byte(min(max((i*255-128*(255-224)+112)/224, 0), 255))
 	}
 	return
 }()
@@ -226,15 +217,9 @@ func toYCbCr(p *vp8.Picture) *image.YCbCr {
 		SubsampleRatio: image.YCbCrSubsampleRatio420,
 		Rect:           image.Rect(0, 0, w, h),
 	}
-	for i, v := range m.Y {
-		m.Y[i] = fullY[v]
-	}
-	for i, v := range m.Cb {
-		m.Cb[i] = fullC[v]
-	}
-	for i, v := range m.Cr {
-		m.Cr[i] = fullC[v]
-	}
+	dsp.ExpandLuma(m.Y)
+	dsp.ExpandChroma(m.Cb)
+	dsp.ExpandChroma(m.Cr)
 	return m
 }
 

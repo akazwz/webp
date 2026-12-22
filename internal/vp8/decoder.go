@@ -270,30 +270,47 @@ func (d *decoder) readModes(x int) {
 	}
 }
 
+// modeTree is the code of the 4x4 modes. Each node has two entries, for a zero
+// and a one: the next node, or the complement of a mode.
+var modeTree = [9][2]int8{
+	{^modeDC, 1},
+	{^modeTM, 2},
+	{^modeV, 3},
+	{4, 6},
+	{^modeH, 5},
+	{^modeRD, ^modeVR},
+	{^modeLD, 7},
+	{^modeVL, 8},
+	{^modeHD, ^modeHU},
+}
+
 func readMode4(r *boolReader, p *[9]uint8) uint8 {
-	switch {
-	case !r.get(p[0]):
-		return modeDC
-	case !r.get(p[1]):
-		return modeTM
-	case !r.get(p[2]):
-		return modeV
-	case !r.get(p[3]):
-		if !r.get(p[4]) {
-			return modeH
+	value, avail, size := r.value, r.n, r.size
+	node := int8(0)
+	for node >= 0 {
+		if avail < 0 {
+			r.value, r.n = value, avail
+			r.fill()
+			value, avail = r.value, r.n
 		}
-		if !r.get(p[5]) {
-			return modeRD
+		next := &modeTree[node]
+		split := 1 + (size-1)*uint32(p[node])>>8
+		top := uint64(split) << 56
+		if value < top {
+			size = split
+			node = next[0]
+		} else {
+			value -= top
+			size -= split
+			node = next[1]
 		}
-		return modeVR
-	case !r.get(p[6]):
-		return modeLD
-	case !r.get(p[7]):
-		return modeVL
-	case !r.get(p[8]):
-		return modeHD
+		shift := bits.LeadingZeros8(uint8(size))
+		size <<= uint(shift)
+		value <<= uint(shift)
+		avail -= shift
 	}
-	return modeHU
+	r.value, r.n, r.size = value, avail, size
+	return uint8(^node)
 }
 
 // readCoefficients reads the levels of a macroblock and dequantizes them.
@@ -366,10 +383,26 @@ func (d *decoder) readCoefficients(r *boolReader, x int) {
 func (d *decoder) readBlock(r *boolReader, typ int, ctx uint8, q *[2]int32, n int, out *block) int {
 	probs := &d.probs[typ]
 	p := &probs[bands[n]&7][ctx]
-	if !r.get(p[0]) {
+	value, avail, size := r.value, r.n, r.size
+	if avail < 0 {
+		r.fill()
+		value, avail = r.value, r.n
+	}
+	split := 1 + (size-1)*uint32(p[0])>>8
+	top := uint64(split) << 56
+	if value < top {
+		shift := bits.LeadingZeros8(uint8(split))
+		r.size = split << uint(shift)
+		r.value = value << uint(shift)
+		r.n = avail - shift
 		return 0
 	}
-	value, avail, size := r.value, r.n, r.size
+	value -= top
+	size -= split
+	shift := bits.LeadingZeros8(uint8(size))
+	size <<= uint(shift)
+	value <<= uint(shift)
+	avail -= shift
 	for {
 		if avail < 28 {
 			r.value, r.n = value, avail
@@ -582,14 +615,9 @@ func (d *decoder) predictBlocks(mb *decodedMB, x int, top *topRow, topY, leftY [
 		copy(b[33:], top.y[16*(x+1):][:4])
 	}
 	out := d.work[:]
-	var s smoother
 	for i, mode := range mb.modes {
-		border := b.block(i)
-		if mode > modeTM {
-			s.init(border)
-		}
 		p := out[4*(i>>2)*stride+4*(i&3):]
-		predict4(p, border, &s, int(mode))
+		dsp.Predict4(p, b.block(i), int(mode))
 		if d.nzRows[i>>2]>>(i&3)&1 != 0 {
 			c := &d.coeffs[i>>2][i&3]
 			if d.acRows[i>>2]>>(i&3)&1 != 0 {

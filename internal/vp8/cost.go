@@ -1,5 +1,7 @@
 package vp8
 
+import "math/bits"
+
 // Costs are in units of 1/256 bit.
 
 func bitCost(bit bool, prob uint8) int {
@@ -56,10 +58,12 @@ func (t *levelCosts) cost(level int) int {
 	return int(t[maxVariableLevel]) + int(levelFixedCosts[level&2047]) - int(levelFixedCosts[maxVariableLevel])
 }
 
-// blockCost returns the cost of coding a block.
-func (e *encoder) blockCost(typ, first, ctx int, levels *[16]int16, last int) int {
-	band := bands[first]
-	p0 := e.probs[typ][band][ctx][0]
+// blockCost returns the cost of coding the levels from position first on, given
+// the mask of the ones that are not zero. It may stop at a partial sum once that
+// exceeds limit.
+func (e *encoder) blockCost(typ, first, ctx int, levels *block, nonZero uint16, limit int) int {
+	last := bits.Len16(nonZero) - 1
+	p0 := e.probs[typ][bands[first&15]&7][ctx][0]
 	if last < first {
 		return bitCost(false, p0)
 	}
@@ -68,36 +72,26 @@ func (e *encoder) blockCost(typ, first, ctx int, levels *[16]int16, last int) in
 	if ctx == 0 {
 		cost = bitCost(true, p0)
 	}
-	table := &costs[band&7][ctx]
-	for n := first; ; n++ {
+	table := &costs[bands[first&15]&7][ctx]
+	for n := first; n < last; n++ {
 		v := int(levels[n&15])
 		v = max(v, -v)
 		cost += table.cost(v)
-		next := min(v, 2)
-		if n == last {
-			if n < 15 {
-				cost += bitCost(false, e.probs[typ][bands[n+1]][next][0])
-			}
+		if cost > limit {
 			return cost
 		}
-		table = &costs[bands[(n+1)&15]&7][next]
+		table = &costs[bands[(n+1)&15]&7][min(v, 2)]
 	}
+	v := int(levels[last&15])
+	v = max(v, -v)
+	cost += table.cost(v)
+	if last < 15 {
+		cost += bitCost(false, e.probs[typ][bands[(last+1)&15]&7][min(v, 2)][0])
+	}
+	return cost
 }
 
-// lastNonZero returns the position of the last non-zero level, or -1.
-func lastNonZero(levels *[16]int16) int {
-	n := 15
-	if l := levels; l[8]|l[9]|l[10]|l[11]|l[12]|l[13]|l[14]|l[15] == 0 {
-		n = 7
-		if l[4]|l[5]|l[6]|l[7] == 0 {
-			n = 3
-		}
-	}
-	for n >= 0 && levels[n&15] == 0 {
-		n--
-	}
-	return n
-}
+const noLimit = 1 << 30
 
 // Costs of the 16x16 luma and chroma prediction modes.
 var (

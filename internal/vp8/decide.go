@@ -1,6 +1,10 @@
 package vp8
 
-import "webp/internal/dsp"
+import (
+	"math/bits"
+
+	"webp/internal/dsp"
+)
 
 // modeScore is the outcome of coding a macroblock in some way.
 type modeScore struct {
@@ -15,6 +19,21 @@ type modeScore struct {
 	luma       [4][4]block
 	chroma     [2][4]block // two rows of U, U, V, V
 	chromaErr  [2][3]int8
+
+	// Masks of the non-zero levels, 16 bits per block.
+	dcMask     uint16
+	lumaMask   [4]uint64
+	chromaMask [2]uint64
+}
+
+// blockBits reduces the masks of four blocks to a bit for each.
+func blockBits(masks uint64) (b uint32) {
+	for i := range 4 {
+		if masks>>(16*i)&0xffff != 0 {
+			b |= 1 << i
+		}
+	}
+	return
 }
 
 const maxScore = 1 << 60
@@ -43,15 +62,8 @@ func (e *encoder) chooseModes() {
 	e.chooseChroma()
 }
 
-func countAC(b *block) int {
-	n := 0
-	for _, v := range b[1:] {
-		if v != 0 {
-			n++
-		}
-	}
-	return n
-}
+// acMask selects all but the first level of four blocks.
+const acMask = 0xfffefffefffefffe
 
 func (e *encoder) isFlatSource() bool {
 	v := e.src[0]
@@ -100,10 +112,8 @@ func (e *encoder) choose16() {
 		}
 		s.rate = int64(e.cost16(s))
 		if flat {
-			for y := range s.luma {
-				for x := range s.luma[y] {
-					flat = flat && countAC(&s.luma[y][x]) == 0
-				}
+			for _, m := range s.lumaMask {
+				flat = flat && m&acMask == 0
 			}
 			if flat {
 				s.distortion *= 2
@@ -151,22 +161,28 @@ func (e *encoder) code16(s *modeScore, mode int, dst []byte) {
 	var t block
 	forwardWHT(&dc, &t)
 	s.nz = 0
-	if dsp.Quantize(&t, &s.dc, &seg.y2) {
+	s.dcMask = dsp.Quantize(&t, &s.dc, &seg.y2)
+	if s.dcMask != 0 {
 		s.nz = 1 << 24
 	}
 	inverseWHT(&t, &dc)
 	if e.opts.Effort == EffortBest {
 		top, left := e.topCtx[e.x], e.leftCtx
 		for y := range c {
+			masks := uint64(0)
 			for x := range c[y] {
-				nz := e.trellis(&c[y][x], &s.luma[y][x], int(top[x]+left[y]), typeI16AC, &seg.y1, seg.trellisI16)
+				mask := e.trellis(&c[y][x], &s.luma[y][x], int(top[x]+left[y]), typeI16AC, &seg.y1, seg.trellisI16)
+				nz := uint8(min(mask, 1))
 				top[x], left[y] = nz, nz
-				s.nz |= uint32(nz) << (4*y + x)
+				masks |= uint64(mask) << (16 * x)
 			}
+			s.lumaMask[y] = masks
+			s.nz |= blockBits(masks) << (4 * y)
 		}
 	} else {
 		for y := range c {
-			s.nz |= dsp.Quantize4(&c[y], &s.luma[y], &seg.y1) << (4 * y)
+			s.lumaMask[y] = dsp.Quantize4(&c[y], &s.luma[y], &seg.y1)
+			s.nz |= blockBits(s.lumaMask[y]) << (4 * y)
 		}
 	}
 	for y := range c {
@@ -180,23 +196,19 @@ func (e *encoder) code16(s *modeScore, mode int, dst []byte) {
 
 func (e *encoder) cost16(s *modeScore) int {
 	top, left := e.topCtx[e.x], e.leftCtx
-	cost := e.blockCost(typeI16DC, 0, int(top[contextDC]+left[contextDC]), &s.dc, lastNonZero(&s.dc))
+	cost := e.blockCost(typeI16DC, 0, int(top[contextDC]+left[contextDC]), &s.dc, s.dcMask, noLimit)
 	for y := range s.luma {
 		for x := range s.luma[y] {
-			cost += e.contextCost(typeI16AC, 1, &top[x], &left[y], &s.luma[y][x])
+			cost += e.contextCost(typeI16AC, 1, &top[x], &left[y], &s.luma[y][x], uint16(s.lumaMask[y]>>(16*x)))
 		}
 	}
 	return cost
 }
 
 // contextCost is blockCost, updating the contexts on both sides.
-func (e *encoder) contextCost(typ, first int, t, l *uint8, levels *block) int {
-	last := lastNonZero(levels)
-	cost := e.blockCost(typ, first, int(*t+*l), levels, last)
-	nz := uint8(0)
-	if last >= first {
-		nz = 1
-	}
+func (e *encoder) contextCost(typ, first int, t, l *uint8, levels *block, nonZero uint16) int {
+	cost := e.blockCost(typ, first, int(*t+*l), levels, nonZero, noLimit)
+	nz := uint8(min(nonZero, 1))
 	*t, *l = nz, nz
 	return cost
 }
@@ -254,13 +266,13 @@ func (e *encoder) choose4() {
 	s.distortion, s.texture, s.rate, s.nz = 0, 0, 0, 0
 	s.header = 211 // cost of choosing 4x4 modes
 	s.update(seg.lambdaMode)
-	bits := int64(0)
+	headerBits := 0
 	top, left := e.topCtx[e.x], e.leftCtx
 	pred, rec := e.pred[predI4:], e.rec4[:]
 	e.startI4()
 	for i := range 16 {
 		e.loadI4(i)
-		predictAll4(pred, e.border.block(i))
+		dsp.PredictAll4(pred, e.border.block(i))
 		modeCosts := e.modeCostsI4(i, &s.modes)
 		t, l := &top[i&3], &left[i>>2]
 		ctx := int(*t + *l)
@@ -268,42 +280,39 @@ func (e *encoder) choose4() {
 		var srcTexture [4]int32
 		dsp.Texture4(e.src4[:], &srcTexture)
 		var levels [3][4]block
-		var candidates [12]modeCandidate
+		var masks [3]uint64
+		var sse, texture [3][4]int32
+		var scores [12]int64
 		first := 0
 		for g := range levels {
 			// Modes 0 to 3, 4 to 7, and 8 to 9 with two unused blocks.
 			o := g>>1*4*stride + g&1*16
 			var c [4]block
-			var sse, texture [4]int32
 			dsp.ForwardDCT4(e.src4[:], pred[o:], &c)
-			var nz uint32
 			if e.opts.Effort == EffortBest {
 				for k := range c {
-					nz |= uint32(e.trellis(&c[k], &levels[g][k], ctx, typeI4, &seg.y1, seg.trellisI4)) << k
+					masks[g] |= uint64(e.trellis(&c[k], &levels[g][k], ctx, typeI4, &seg.y1, seg.trellisI4)) << (16 * k)
 				}
 			} else {
-				nz = dsp.Quantize4(&c, &levels[g], &seg.y1)
+				masks[g] = dsp.Quantize4(&c, &levels[g], &seg.y1)
 			}
 			dsp.InverseDCT4(pred[o:], &c, rec[o:])
-			dsp.SSE4(e.src4[:], rec[o:], &sse)
-			dsp.Texture4(rec[o:], &texture)
-			for k := 0; k < 4 && 4*g+k < numModesI4; k++ {
-				mode := 4*g + k
-				m := &candidates[mode]
-				m.mode = mode
-				m.distortion = int64(sse[k])
-				m.texture = (seg.lambdaTexture*textureLoss(texture[k], srcTexture[k]) + 128) >> 8
-				m.header = int64(modeCosts[mode])
-				m.nz = nz >> k & 1
-				m.score = 256*(m.distortion+m.texture) + m.header*seg.lambdaI4
-				if m.score < candidates[first].score {
-					first = mode
-				}
+			dsp.SSE4(e.src4[:], rec[o:], &sse[g])
+			dsp.Texture4(rec[o:], &texture[g])
+			for k := range 4 {
+				texture[g][k] = int32((seg.lambdaTexture*textureLoss(texture[g][k], srcTexture[k]) + 128) >> 8)
+				scores[4*g+k] = 256 * int64(sse[g][k]+texture[g][k])
+			}
+		}
+		for mode, c := range modeCosts {
+			scores[mode] += int64(c) * seg.lambdaI4
+			if scores[mode] < scores[first] {
+				first = mode
 			}
 		}
 		// The rate only adds to the score. Starting with the most promising
 		// mode saves computing it for most of the others.
-		best := modeCandidate{score: maxScore}
+		best, bestScore, bestRate := first, int64(maxScore), 0
 		for i := -1; i < numModesI4; i++ {
 			mode := i
 			if i < 0 {
@@ -311,38 +320,42 @@ func (e *encoder) choose4() {
 			} else if i == first {
 				continue
 			}
-			m := &candidates[mode]
-			if m.score >= best.score {
+			if scores[mode] >= bestScore {
 				continue
 			}
-			lv := &levels[mode>>2][mode&3]
-			last := lastNonZero(lv)
-			if mode > 0 && (last <= flatLimitI4 || countAC(lv) <= flatLimitI4) {
-				m.rate = flatPenalty
+			limit := noLimit
+			if i >= 0 {
+				limit = int((bestScore - scores[mode]) / seg.lambdaI4)
 			}
-			m.rate += int64(e.blockCost(typeI4, 0, ctx, lv, last))
-			m.score += m.rate * seg.lambdaI4
-			if m.score < best.score {
-				best = *m
+			mask := uint16(masks[mode>>2] >> (16 * (mode & 3)))
+			rate := 0
+			if mode > 0 && bits.OnesCount16(mask&^1) <= flatLimitI4 {
+				rate = flatPenalty
+			}
+			rate += e.blockCost(typeI4, 0, ctx, &levels[mode>>2][mode&3], mask, limit-rate)
+			if score := scores[mode] + int64(rate)*seg.lambdaI4; score < bestScore {
+				best, bestScore, bestRate = mode, score, rate
 			}
 		}
-		s.distortion += best.distortion
-		s.texture += best.texture
-		s.header += best.header
-		s.rate += best.rate
-		s.nz |= best.nz << i
+		mask := uint16(masks[best>>2] >> (16 * (best & 3)))
+		nz := min(mask, 1)
+		s.distortion += int64(sse[best>>2][best&3])
+		s.texture += int64(texture[best>>2][best&3])
+		s.header += int64(modeCosts[best])
+		s.rate += int64(bestRate)
+		s.nz |= uint32(nz) << i
 		s.update(seg.lambdaMode)
-		bits += best.header
-		if s.score >= e.score.score || bits > int64(e.maxI4Bits) {
+		headerBits += int(modeCosts[best])
+		if s.score >= e.score.score || headerBits > e.maxI4Bits {
 			return
 		}
-		mode := best.mode
-		s.modes[i] = uint8(mode)
-		s.luma[i>>2][i&3] = levels[mode>>2][mode&3]
-		r := rec[mode>>3*4*stride+mode&7*4:]
+		s.modes[i] = uint8(best)
+		s.luma[i>>2][i&3] = levels[best>>2][best&3]
+		s.lumaMask[i>>2] = s.lumaMask[i>>2]&^(0xffff<<(16*(i&3))) | uint64(mask)<<(16*(i&3))
+		r := rec[best>>3*4*stride+best&7*4:]
 		copy4x4(e.tmp[4*(i>>2)*stride+4*(i&3):], r)
 		e.border.update(i, r)
-		*t, *l = uint8(best.nz), uint8(best.nz)
+		*t, *l = uint8(nz), uint8(nz)
 	}
 	e.score, e.trial = s, e.score
 	e.swapOut()
@@ -350,15 +363,10 @@ func (e *encoder) choose4() {
 	e.mb.modes = s.modes
 }
 
-type modeCandidate struct {
-	mode                                     int
-	distortion, texture, header, rate, score int64
-	nz                                       uint32
-}
-
 func (e *encoder) chooseChroma() {
 	seg, s := e.seg, e.trial
 	var bestLevels [2][4]block
+	var bestMask [2]uint64
 	var bestErr [2][3]int8
 	var bestNZ uint32
 	best := int64(maxScore)
@@ -375,10 +383,8 @@ func (e *encoder) chooseChroma() {
 		s.rate = int64(e.costChroma(s))
 		if mode > 0 {
 			n := 0
-			for y := range s.chroma {
-				for x := range s.chroma[y] {
-					n += countAC(&s.chroma[y][x])
-				}
+			for _, m := range s.chromaMask {
+				n += bits.OnesCount64(m & acMask)
 			}
 			if n <= flatLimitUV {
 				s.rate += 8 * flatPenalty
@@ -387,12 +393,12 @@ func (e *encoder) chooseChroma() {
 		s.update(seg.lambdaUV)
 		if s.score < best {
 			best = s.score
-			bestLevels, bestErr, bestNZ = s.chroma, s.chromaErr, s.nz
+			bestLevels, bestMask, bestErr, bestNZ = s.chroma, s.chromaMask, s.chromaErr, s.nz
 			e.mb.modeUV = uint8(mode)
 			copyChroma(e.out[:], e.tmp[:])
 		}
 	}
-	e.score.chroma, e.score.chromaErr = bestLevels, bestErr
+	e.score.chroma, e.score.chromaMask, e.score.chromaErr = bestLevels, bestMask, bestErr
 	e.score.nz |= bestNZ
 	e.diffuse()
 }
@@ -409,7 +415,7 @@ func (e *encoder) costChroma(s *modeScore) int {
 	for c := 0; c < 4; c += 2 {
 		for y := 0; y < 2; y++ {
 			for x := 0; x < 2; x++ {
-				cost += e.contextCost(typeChroma, 0, &top[4+c+x], &left[4+c+y], &s.chroma[y][c+x])
+				cost += e.contextCost(typeChroma, 0, &top[4+c+x], &left[4+c+y], &s.chroma[y][c+x], uint16(s.chromaMask[y]>>(16*(c+x))))
 			}
 		}
 	}
@@ -429,7 +435,8 @@ func (e *encoder) codeChroma(s *modeScore, mode int, dst []byte) {
 	s.nz = 0
 	// No trellis here: it costs visible color for few bytes.
 	for y := range c {
-		s.nz |= dsp.Quantize4(&c[y], &s.chroma[y], m) << (16 + 4*y)
+		s.chromaMask[y] = dsp.Quantize4(&c[y], &s.chroma[y], m)
+		s.nz |= blockBits(s.chromaMask[y]) << (16 + 4*y)
 	}
 	for y := range c {
 		o := 4 * y * stride
@@ -503,12 +510,12 @@ func (e *encoder) chooseByError() {
 
 	is4x4 := try4
 	if try4 {
-		score, bits := seg.penaltyI4, 0
+		score, headerBits := seg.penaltyI4, 0
 		pred, rec := e.pred[predI4:], e.rec4[:]
 		e.startI4()
 		for i := range 16 {
 			e.loadI4(i)
-			predictAll4(pred, e.border.block(i))
+			dsp.PredictAll4(pred, e.border.block(i))
 			modeCosts := e.modeCostsI4(i, &s.modes)
 			best, bestMode := int64(maxScore), 0
 			for g := range 3 {
@@ -520,9 +527,9 @@ func (e *encoder) chooseByError() {
 					}
 				}
 			}
-			bits += int(modeCosts[bestMode])
+			headerBits += int(modeCosts[bestMode])
 			score += best
-			if score >= best16 || bits > e.maxI4Bits {
+			if score >= best16 || headerBits > e.maxI4Bits {
 				is4x4 = false
 				break
 			}
@@ -531,9 +538,10 @@ func (e *encoder) chooseByError() {
 			o := g>>1*4*stride + g&1*16
 			var c, levels [4]block
 			dsp.ForwardDCT4(e.src4[:], pred[o:], &c)
-			nz := dsp.Quantize4(&c, &levels, &seg.y1)
+			mask := uint64(uint16(dsp.Quantize4(&c, &levels, &seg.y1) >> (16 * (bestMode & 3))))
 			dsp.InverseDCT4(pred[o:], &c, rec[o:])
-			s.nz |= nz >> (bestMode & 3) & 1 << i
+			s.nz |= uint32(min(mask, 1)) << i
+			s.lumaMask[i>>2] = s.lumaMask[i>>2]&^(0xffff<<(16*(i&3))) | mask<<(16*(i&3))
 			s.luma[i>>2][i&3] = levels[bestMode&3]
 			r := rec[o+4*(bestMode&3):]
 			copy4x4(e.out[4*(i>>2)*stride+4*(i&3):], r)

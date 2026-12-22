@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 
+	"webp/internal/dsp"
 	"webp/internal/testimage"
 )
 
@@ -175,13 +176,16 @@ func TestYCbCr(t *testing.T) {
 			t.Errorf("%v: mean squared error of luma is %.1f", ratio, mse)
 		}
 	}
-	for i := range 256 {
-		v := min(max(i, 16), 235)
-		if limitedY[fullY[v]] != byte(v) {
-			t.Errorf("luma %d is not stable", v)
-		}
-		if v = min(max(i, 16), 240); limitedC[fullC[v]] != byte(v) {
-			t.Errorf("chroma %d is not stable", v)
+	var y, c [256]byte
+	for i := range y {
+		y[i], c[i] = byte(min(max(i, 16), 235)), byte(min(max(i, 16), 240))
+	}
+	fullY, fullC := y, c
+	dsp.ExpandLuma(fullY[:])
+	dsp.ExpandChroma(fullC[:])
+	for i := range y {
+		if limitedY[fullY[i]] != y[i] || limitedC[fullC[i]] != c[i] {
+			t.Errorf("conversion of %d and %d is not stable", y[i], c[i])
 		}
 	}
 }

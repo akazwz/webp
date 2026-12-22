@@ -103,9 +103,32 @@ var inverseConsts = struct{ cos, sin [8]int16 }{
 	sin: [8]int16{-30068, -30068, -30068, -30068, -30068, -30068, -30068, -30068},
 }
 
-// maxNarrowCoeff bounds the coefficients for which the inverse transform
-// cannot overflow 16 bits: each pass grows values by at most 1+1+1.307+0.541.
-const maxNarrowCoeff = 2200
+// inversePass is one dimension of the inverse transform.
+func inversePass(i0, i1, i2, i3, kCos, kSin i16x8) (_, _, _, _ i16x8) {
+	a, b := i0.Add(i2), i0.Sub(i2)
+	c := mulHigh(i1, kSin).Add(i1).Sub(mulHigh(i3, kCos).Add(i3))
+	d := mulHigh(i1, kCos).Add(i1).Add(mulHigh(i3, kSin).Add(i3))
+	return a.Add(d), b.Add(c), b.Sub(c), a.Sub(d)
+}
+
+func inverseDCTSIMD(p []byte, in *Block) {
+	r01 := archsimd.LoadInt16x8Array((*[8]int16)(in[0:8]))
+	r23 := archsimd.LoadInt16x8Array((*[8]int16)(in[8:16]))
+	if r01.Abs().Max(r23.Abs()).ReduceMax() > maxNarrowCoeff {
+		inverseDCTScalar(p, in, p)
+		return
+	}
+	// Only the low halves matter.
+	kCos := archsimd.LoadInt16x8Array(&inverseConsts.cos)
+	kSin := archsimd.LoadInt16x8Array(&inverseConsts.sin)
+	i0, i1, i2, i3 := transpose4x4(inversePass(r01, hi64(r01, r01), r23, hi64(r23, r23), kCos, kSin))
+	i0, i1, i2, i3 = inversePass(i0.Add(archsimd.BroadcastInt16x8(4)), i1, i2, i3, kCos, kSin)
+	i0, i1, i2, i3 = transpose4x4(i0, i1, i2, i3)
+	lo, hi := widen(load4x4(p))
+	lo = lo.Add(lo64(i0, i1).ShiftAllRight(3))
+	hi = hi.Add(lo64(i2, i3).ShiftAllRight(3))
+	store4x4(p, joinHalves(lo.SaturateToUint8(), hi.SaturateToUint8()))
+}
 
 func inverseDCT4SIMD(pred []byte, in *[4]Block, dst []byte) {
 	var m u16x8
@@ -165,7 +188,7 @@ var (
 	zigzagHi1 = [16]uint8{2, 3, 8, 9, 10, 11, 4, 5, 255, 255, 6, 7, 12, 13, 14, 15}
 )
 
-func quantize4SIMD(coeffs, levels *[4]Block, m *Matrix) (nonZero uint32) {
+func quantize4SIMD(coeffs, levels *[4]Block, m *Matrix) (nonZero uint64) {
 	q0 := archsimd.LoadUint16x8Array((*[8]uint16)(m.Q[0:8])).BitsToInt16()
 	q1 := archsimd.LoadUint16x8Array((*[8]uint16)(m.Q[8:16])).BitsToInt16()
 	iq0 := archsimd.LoadUint16x8Array((*[8]uint16)(m.IQ[0:8]))
@@ -189,15 +212,15 @@ func quantize4SIMD(coeffs, levels *[4]Block, m *Matrix) (nonZero uint32) {
 		c0, c1 := x0.Abs().Add(sh0), x1.Abs().Add(sh1)
 		l0 := mulAddHigh(c0, iq0, b0, b1).ShiftAllRight(quantFix - 16).Min(limit).BitsToInt16()
 		l1 := mulAddHigh(c1, iq1, b2, b3).ShiftAllRight(quantFix - 16).Min(limit).BitsToInt16()
-		if l0.Or(l1).ReduceMax() != 0 {
-			nonZero |= 1 << b
-		}
 		l0, l1 = l0.Xor(s0).Sub(s0), l1.Xor(s1).Sub(s1)
 		l0.Mul(q0).StoreArray((*[8]int16)(in[0:8]))
 		l1.Mul(q1).StoreArray((*[8]int16)(in[8:16]))
 		v0, v1 := l0.ToBits().ReshapeToUint8s(), l1.ToBits().ReshapeToUint8s()
-		lookup(v0, zl0).Or(lookup(v1, zl1)).ReshapeToUint16s().BitsToInt16().StoreArray((*[8]int16)(out[0:8]))
-		lookup(v0, zh0).Or(lookup(v1, zh1)).ReshapeToUint16s().BitsToInt16().StoreArray((*[8]int16)(out[8:16]))
+		z0 := lookup(v0, zl0).Or(lookup(v1, zl1)).ReshapeToUint16s().BitsToInt16()
+		z1 := lookup(v0, zh0).Or(lookup(v1, zh1)).ReshapeToUint16s().BitsToInt16()
+		z0.StoreArray((*[8]int16)(out[0:8]))
+		z1.StoreArray((*[8]int16)(out[8:16]))
+		nonZero |= uint64(nonZeroMask(z0, z1)) << (16 * b)
 	}
 	return nonZero
 }
@@ -257,4 +280,56 @@ func bins4SIMD(c *[4]Block) {
 			archsimd.LoadInt16x8Array(p).Abs().ShiftAllRight(3).Min(limit).BitsToInt16().StoreArray(p)
 		}
 	}
+}
+
+// expandSIMD converts whole vectors and returns the number of samples done.
+func expandSIMD(p []byte, k *expandConsts) int {
+	black := archsimd.BroadcastUint8x16(k.black)
+	scale := archsimd.BroadcastUint16x8(k.scale)
+	offset := archsimd.BroadcastInt16x8(int16(k.offset))
+	round := archsimd.BroadcastUint32x4(k.round)
+	n := 0
+	for ; len(p) >= 16; p = p[16:] {
+		q := (*[16]byte)(p)
+		lo, hi := widen(archsimd.LoadUint8x16Array(q).SubSaturated(black))
+		lo = lo.Add(mulAddHigh(lo.ToBits(), scale, round, round).BitsToInt16()).Sub(offset)
+		hi = hi.Add(mulAddHigh(hi.ToBits(), scale, round, round).BitsToInt16()).Sub(offset)
+		joinHalves(lo.SaturateToUint8(), hi.SaturateToUint8()).StoreArray(q)
+		n += 16
+	}
+	return n
+}
+
+var lumaConsts = struct {
+	redBlue, green [8]int16
+	round          [4]int32
+}{
+	redBlue: [8]int16{16839, 6420, 16839, 6420, 16839, 6420, 16839, 6420},
+	green:   [8]int16{33059 - 1<<15, 0, 33059 - 1<<15, 0, 33059 - 1<<15, 0, 33059 - 1<<15, 0},
+	round:   [4]int32{16<<16 + 1<<15, 16<<16 + 1<<15, 16<<16 + 1<<15, 16<<16 + 1<<15},
+}
+
+// lumaSIMD converts whole vectors and returns the number of pixels done.
+func lumaSIMD(dst, rgba []byte) int {
+	k := &lumaConsts
+	redBlue, green := archsimd.LoadInt16x8Array(&k.redBlue), archsimd.LoadInt16x8Array(&k.green)
+	round := archsimd.LoadInt32x4Array(&k.round)
+	low := archsimd.BroadcastUint16x8(255)
+	n := 0
+	for ; len(dst) >= 16 && len(rgba) >= 64; dst, rgba = dst[16:], rgba[64:] {
+		var v [4]i32x4
+		for i := range v {
+			p := archsimd.LoadUint8x16Array((*[16]byte)(rgba[16*i:])).ReshapeToUint16s()
+			ga := p.ShiftAllRight(8)
+			// The weight of green has 16 bits; its top bit is added as a shift.
+			g := ga.BitsToInt16()
+			big := p.And(low.ShiftAllLeft(8)).ReshapeToUint32s().ShiftAllLeft(16).ShiftAllRight(9).BitsToInt32()
+			v[i] = p.And(low).BitsToInt16().DotProductPairs(redBlue).Add(g.DotProductPairs(green)).Add(big).Add(round)
+		}
+		lo := high16(v[0].ToBits(), v[1].ToBits()).BitsToInt16()
+		hi := high16(v[2].ToBits(), v[3].ToBits()).BitsToInt16()
+		joinHalves(lo.SaturateToUint8(), hi.SaturateToUint8()).StoreArray((*[16]byte)(dst))
+		n += 16
+	}
+	return n
 }
