@@ -1,6 +1,10 @@
 package vp8l
 
-import "github.com/akazwz/webp/internal/par"
+import (
+	"slices"
+
+	"github.com/akazwz/webp/internal/par"
+)
 
 // cluster groups the histograms of image regions so that sharing prefix codes
 // saves more than it costs. It returns the merged histograms and the index of
@@ -86,7 +90,8 @@ func forEachBatch(n int, f func(from, to int)) {
 func coarse(regions []*histogram) []*histogram {
 	clone := func(h *histogram) *histogram {
 		c := *h
-		c.counts = append([]uint32(nil), h.counts...)
+		c.counts = slices.Clone(h.counts)
+		c.symbols = slices.Clone(h.symbols)
 		return &c
 	}
 	const bins = 4

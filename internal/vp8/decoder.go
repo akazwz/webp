@@ -63,11 +63,12 @@ type decoder struct {
 	leftModes [4]uint8
 	topCtx    []contexts
 	leftCtx   contexts
-	work      [workLen]byte
 }
 
 // A residual holds the dequantized coefficients of a macroblock.
 type residual struct {
+	// Blocks without a bit in nzRows are zero. Reconstruction clears the others,
+	// which are few, so that the next macroblock can use them.
 	coeffs [6][4]block // four rows of luma, two of U, U, V, V
 	nzRows [6]uint8    // a bit per block with coefficients
 	acRows [4]uint8    // a bit per luma block with more than the first one
@@ -123,15 +124,16 @@ func Decode(data []byte, finish func(luma, u, v []byte)) (*Picture, error) {
 func (d *decoder) decodeRows() error {
 	// Prediction uses unfiltered samples of the row above, so filtering lags
 	// behind and saved rows stand in for the picture.
-	top := newTopRow(d.mbW)
+	rec := d.newReconstructor(newTopRow(d.mbW))
 	mbs := make([]decodedMB, d.mbW)
 	var res residual
 	for y := range d.mbH {
-		r := d.startRow(y)
+		d.leftModes, d.leftCtx = [4]uint8{}, contexts{}
+		r := d.partition(y)
 		for x := range mbs {
 			d.readModes(&mbs[x], x)
 			d.readCoefficients(r, &mbs[x], &res, x)
-			d.reconstruct(&mbs[x], &res, x, y, top)
+			rec.reconstruct(&mbs[x], &res, x, y)
 		}
 		if d.r.overrun() || r.overrun() {
 			return errTruncated
@@ -159,11 +161,8 @@ func (d *decoder) finishRow(mbs []decodedMB, y int) {
 	d.finish(p.Y[from:to], p.U[from/4:to/4], p.V[from/4:to/4])
 }
 
-// startRow returns the reader for the coefficients of a row.
-func (d *decoder) startRow(y int) *boolReader {
-	d.leftModes, d.leftCtx = [4]uint8{}, contexts{}
-	return &d.partitions[y&(d.numParts-1)]
-}
+// partition returns the reader for the coefficients of a row.
+func (d *decoder) partition(y int) *boolReader { return &d.partitions[y&(d.numParts-1)] }
 
 func (d *decoder) header(rest []byte) error {
 	r := &d.r
@@ -393,7 +392,6 @@ func (d *decoder) readCoefficients(r *boolReader, mb *decodedMB, res *residual, 
 		mb.filter.inner = mb.is4x4
 		return
 	}
-	res.coeffs = [6][4]block{}
 	q := &d.quant[mb.segment]
 	typ, first := typeI4, 0
 	any := uint8(0)
@@ -593,18 +591,29 @@ func readLarge(r *boolReader, p *[probsPerContext]uint8) int32 {
 	return base + v
 }
 
-// topRow holds unfiltered samples above the current row of macroblocks.
-type topRow struct {
-	y, u, v []byte
-	left    [3]byte // the corner samples of Y, U and V
-}
+// topRow holds, for each column, unfiltered samples from the lower edge of the
+// last macroblock that was reconstructed.
+type topRow struct{ y, u, v []byte }
 
 func newTopRow(mbW int) *topRow {
-	return &topRow{y: make([]byte, 16*mbW), u: make([]byte, 8*mbW), v: make([]byte, 8*mbW)}
+	return &topRow{make([]byte, 16*mbW), make([]byte, 8*mbW), make([]byte, 8*mbW)}
+}
+
+// A reconstructor handles the macroblocks of a row from left to right.
+type reconstructor struct {
+	*decoder
+	top    *topRow
+	corner [3]byte // samples of Y, U and V above and to the left of the next macroblock
+	work   [workLen]byte
+}
+
+func (d *decoder) newReconstructor(top *topRow) *reconstructor {
+	return &reconstructor{decoder: d, top: top}
 }
 
 // reconstruct predicts a macroblock, adds the residuals and stores it.
-func (d *decoder) reconstruct(mb *decodedMB, res *residual, x, y int, top *topRow) {
+func (d *reconstructor) reconstruct(mb *decodedMB, res *residual, x, y int) {
+	top := d.top
 	out := d.work[:]
 	stY := d.pic.Stride()
 	stC := stY / 2
@@ -628,18 +637,19 @@ func (d *decoder) reconstruct(mb *decodedMB, res *residual, x, y int, top *topRo
 		}
 		leftY, leftU, leftV = ly[:], lu[:], lv[:]
 		if y > 0 {
-			cornerY, cornerU, cornerV = top.left[0], top.left[1], top.left[2]
+			cornerY, cornerU, cornerV = d.corner[0], d.corner[1], d.corner[2]
 		}
 	}
 
 	if mb.is4x4 {
-		d.predictBlocks(mb, res, x, top, topY, leftY, cornerY)
+		d.predictBlocks(mb, res, x, topY, leftY, cornerY)
 	} else {
 		predictMode(out, topY, leftY, cornerY, 16, int(mb.modes[0]))
 		for i, nz := range res.nzRows[:4] {
 			if nz != 0 {
 				row := out[4*i*stride:]
 				dsp.InverseDCT4(row, &res.coeffs[i], row)
+				res.coeffs[i] = [4]block{}
 			}
 		}
 	}
@@ -649,10 +659,11 @@ func (d *decoder) reconstruct(mb *decodedMB, res *residual, x, y int, top *topRo
 		if nz != 0 {
 			row := out[4*i*stride+offU:]
 			dsp.InverseDCT4(row, &res.coeffs[4+i], row)
+			res.coeffs[4+i] = [4]block{}
 		}
 	}
 
-	top.left = [3]byte{top.y[16*x+15], top.u[8*x+7], top.v[8*x+7]}
+	d.corner = [3]byte{top.y[16*x+15], top.u[8*x+7], top.v[8*x+7]}
 	for i := range 16 {
 		*(*[16]byte)(d.pic.Y[oY+i*stY:]) = [16]byte(out[i*stride:])
 	}
@@ -666,11 +677,11 @@ func (d *decoder) reconstruct(mb *decodedMB, res *residual, x, y int, top *topRo
 }
 
 // predictBlocks reconstructs luma with a mode for each 4x4 block.
-func (d *decoder) predictBlocks(mb *decodedMB, res *residual, x int, top *topRow, topY, leftY []byte, corner byte) {
+func (d *reconstructor) predictBlocks(mb *decodedMB, res *residual, x int, topY, leftY []byte, corner byte) {
 	var b i4Border
 	b.init(topY, leftY, corner)
 	if topY != nil && x+1 < d.mbW {
-		copy(b[33:], top.y[16*(x+1):][:4])
+		copy(b[33:], d.top.y[16*(x+1):][:4])
 	}
 	out := d.work[:]
 	for i, mode := range mb.modes {
@@ -683,6 +694,7 @@ func (d *decoder) predictBlocks(mb *decodedMB, res *residual, x int, top *topRow
 			} else {
 				addDC(p, (int(c[0])+4)>>3)
 			}
+			*c = block{}
 		}
 		b.update(i, p)
 	}

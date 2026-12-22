@@ -84,79 +84,83 @@ func (r *runningCounts) combinedEntropy(c *[256]uint32) float32 {
 	return xlogx(total) + xlogx(total+r.total) - sum
 }
 
-// codeCost estimates the bits of coding symbols with counts a+b, including
-// the prefix code. b may be nil.
-func codeCost(a, b []uint32) float32 {
-	var total, peak uint32
-	var sum float32
-	used, changes := 0, 0
-	previous := false
-	add := func(v uint32) {
-		if v == 0 {
-			if previous {
-				changes++
-			}
-			previous = false
-			return
-		}
-		if !previous {
-			changes++
-		}
-		previous = true
-		used++
-		total += v
-		peak = max(peak, v)
-		sum += xlogx(v)
-	}
-	if b == nil {
-		for _, v := range a {
-			add(v)
-		}
-	} else {
-		b = b[:len(a)]
-		i := 0
-		for ; i+4 <= len(a); i += 4 {
-			v, w := (*[4]uint32)(a[i:]), (*[4]uint32)(b[i:])
-			if !previous && v[0]|v[1]|v[2]|v[3]|w[0]|w[1]|w[2]|w[3] == 0 {
-				continue // most counts are zero
-			}
-			add(v[0] + w[0])
-			add(v[1] + w[1])
-			add(v[2] + w[2])
-			add(v[3] + w[3])
-		}
-		for ; i < len(a); i++ {
-			add(a[i] + b[i])
-		}
-	}
-	switch used {
+// A summary tells what is needed to estimate the bits of coding the symbols of
+// a histogram's part, including the prefix code.
+type summary struct {
+	total, peak uint32
+	entropy     float32 // the sum of xlogx of all counts
+	used        int32   // symbols with a count
+	changes     int32   // between symbols with and without a count, in order
+}
+
+func (s *summary) cost() float32 {
+	switch s.used {
 	case 0, 1:
 		return 12
 	case 2:
-		return 20 + float32(total)
+		return 20 + float32(s.total)
 	}
-	bits := xlogx(total) - sum
-	if 2*peak > total {
+	bits := xlogx(s.total) - s.entropy
+	if 2*s.peak > s.total {
 		// The most frequent symbol takes one bit, not less. The other ones
 		// take one bit on top of a code of their own.
-		bits = float32(total) + xlogx(total-peak) - (sum - xlogx(peak))
+		bits = float32(s.total) + xlogx(s.total-s.peak) - (s.entropy - xlogx(s.peak))
 	}
-	return bits + 40 + float32(3.2*float32(used)) + float32(2.5*float32(changes))
+	return bits + 40 + float32(3.2*float32(s.used)) + float32(2.5*float32(s.changes))
+}
+
+type symbolCount struct {
+	symbol int32 // within its part
+	count  uint32
+}
+
+// add returns the summary after adding symbols, given in ascending order, to
+// counts, which s summarizes. It leaves counts unchanged.
+func (s summary) add(counts []uint32, symbols []symbolCount) summary {
+	gain := float32(0)
+	before := int32(-1) // the last symbol that is new
+	for _, c := range symbols {
+		i := int(c.symbol)
+		old := counts[i]
+		sum := old + c.count
+		s.total += c.count
+		s.peak = max(s.peak, sum)
+		gain += xlogx(sum) - xlogx(old)
+		if old != 0 {
+			continue
+		}
+		s.used++
+		// Each neighbor without a count makes for another change. Between
+		// other neighbors and this symbol, there no longer is one.
+		if i > 0 && (counts[i-1] != 0 || before == c.symbol-1) {
+			s.changes--
+		} else {
+			s.changes++
+		}
+		if i+1 < len(counts) {
+			if counts[i+1] != 0 {
+				s.changes--
+			} else {
+				s.changes++
+			}
+		}
+		before = c.symbol
+	}
+	s.entropy += gain
+	return s
 }
 
 // A histogram counts the symbols of the five prefix codes. The green code
 // comes last because the color cache extends it.
 type histogram struct {
 	counts []uint32
-	cost   float32
-	parts  [5]float32
-	extent [5]extent
-}
 
-// An extent tells where the counts of a part are not zero.
-type extent struct {
-	end    int // after the last one
-	single bool
+	// What updateCost sets.
+	cost      float32
+	parts     [5]float32
+	summaries [5]summary
+	symbols   []symbolCount // those with a count, by part
+	ends      [6]int32      // where the symbols of each part end, after a zero
 }
 
 const (
@@ -193,31 +197,47 @@ func (h *histogram) part(i int) []uint32 {
 
 func (h *histogram) updateCost() {
 	h.cost = 0
+	h.symbols = h.symbols[:0]
 	for i := range h.parts {
 		p := h.part(i)
-		h.parts[i] = codeCost(p, nil)
+		start := len(h.symbols)
+		for k := 0; k < len(p); k += 4 {
+			// Most counts are zero.
+			if k+4 <= len(p) {
+				if q := (*[4]uint32)(p[k:]); q[0]|q[1]|q[2]|q[3] == 0 {
+					continue
+				}
+			}
+			for j, v := range p[k:min(k+4, len(p))] {
+				if v != 0 {
+					h.symbols = append(h.symbols, symbolCount{int32(k + j), v})
+				}
+			}
+		}
+		h.ends[i+1] = int32(len(h.symbols))
+		s := summary{}
+		last := int32(-2)
+		for _, c := range h.symbols[start:] {
+			s.total += c.count
+			s.peak = max(s.peak, c.count)
+			s.entropy += xlogx(c.count)
+			s.used++
+			if c.symbol != last+1 {
+				s.changes += 2
+			}
+			last = c.symbol
+		}
+		if int(last) == len(p)-1 {
+			s.changes-- // nothing follows
+		}
+		h.summaries[i] = s
+		h.parts[i] = s.cost()
 		h.cost += h.parts[i]
-		end := len(p)
-		for end > 0 && p[end-1] == 0 {
-			end--
-		}
-		first := 0
-		for first < end && p[first] == 0 {
-			first++
-		}
-		h.extent[i] = extent{end, first == end-1}
 	}
 }
 
 // empty reports whether nothing was counted before the last updateCost.
-func (h *histogram) empty() bool {
-	for _, e := range h.extent {
-		if e.end > 0 {
-			return false
-		}
-	}
-	return true
-}
+func (h *histogram) empty() bool { return len(h.symbols) == 0 }
 
 // mergedCost returns the cost of h and o together, or something larger than
 // limit once that is certain. The costs of both must be up to date.
@@ -231,16 +251,13 @@ func (h *histogram) mergedCost(o *histogram, limit float32) float32 {
 		if cost > limit {
 			return cost
 		}
-		least := max(h.parts[i], o.parts[i])
-		c := least
-		// Often there is only one symbol, the same in both.
-		if e, f := h.extent[i], o.extent[i]; !e.single || e != f {
-			p, q := h.part(i), o.part(i)
-			// Beyond the last count is at most one more run of zeros.
-			end := min(max(e.end, f.end)+1, len(p))
-			c = codeCost(p[:end], q[:end])
+		// Add the part with fewer symbols to the other one.
+		a, b := h, o
+		if a.summaries[i].used < b.summaries[i].used {
+			a, b = b, a
 		}
-		cost += c - float32(least*0.99)
+		s := a.summaries[i].add(a.part(i), b.symbols[b.ends[i]:b.ends[i+1]])
+		cost += s.cost() - float32(max(h.parts[i], o.parts[i])*0.99)
 	}
 	return cost
 }

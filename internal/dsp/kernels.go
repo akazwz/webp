@@ -77,6 +77,17 @@ func FilterRows(a, b []byte, stride int, e Edge) {
 	filterScalar(b, stride, 1, e)
 }
 
+// FilterRow filters a horizontal edge that is 16 samples long. The slice starts
+// four rows above the edge.
+func FilterRow(p []byte, stride int, e Edge) {
+	if useSIMD {
+		filterRowSIMD(p, stride, e)
+		return
+	}
+	filterScalar(p, stride, 1, e)
+	filterScalar(p[8:], stride, 1, e)
+}
+
 // FilterColumns is FilterRows for vertical edges. Both slices start four
 // samples to the left of the edge.
 func FilterColumns(a, b []byte, stride int, e Edge) {

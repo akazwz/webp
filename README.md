@@ -34,16 +34,19 @@ err = webp.EncodeAll(w, &webp.Animation{Images: images, Delay: delays}, nil)
 
 ## Performance
 
-Time and size relative to libwebp (commit 37320dd, with SIMD), in total for 23 photos, screenshots and icons, on one core of a Xeon Platinum 8259CL:
+Time relative to libwebp (commit 37320dd, with SIMD), in total for 23 photos, screenshots and icons on a Xeon Platinum 8259CL. Less is faster:
 
-| | Encoding time | Size | Decoding time |
-|---|---|---|---|
-| Lossy | 1.08 | +0.5% | 1.39 |
-| Lossy, `BestSpeed` | 0.99 | −0.5% | |
-| Lossless | 0.67 | −1.7% | 1.22 |
-| Lossless, `BestSpeed` | 0.66 | +1.9% | |
+| | Lossy encoding | Lossy decoding | Lossless encoding | Lossless decoding |
+|---|---|---|---|---|
+| 1 core | 1.05 | 1.36 | 0.60 | 1.21 |
+| 8 cores, libwebp with `-mt` | 0.25 | 0.89 | 0.31 | 0.84 |
+| 8 cores, libwebp with its default of one thread | 0.23 | 0.71 | 0.25 | 0.83 |
 
-Single images differ: small icons and screenshots with few colors take up to four times as long to encode as with libwebp. With Go 1.27, and thus without SIMD, lossy images take 2.7 times as long to encode and twice as long to decode as with Go 1.28. `mise run compare` measures your own images.
+Lossy files are 0.5% larger than those of libwebp at the same settings, lossless ones 1.7% smaller.
+
+Large images use up to `GOMAXPROCS` goroutines. That shortens the time for an image, but does not save processor time, so a server that handles many images at once gains little. The output does not depend on the number of processors.
+
+Small icons and screenshots with few colors take up to about twice as long to encode as with libwebp on one core. With Go 1.27, and thus without SIMD, lossy images take 2.7 times as long to encode and twice as long to decode as with Go 1.28. `mise run compare` measures your own images; add `-- -mt` to let libwebp use several threads.
 
 ## Limitations
 

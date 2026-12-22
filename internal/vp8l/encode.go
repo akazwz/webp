@@ -39,6 +39,13 @@ func EncodeRaw(pix []uint32, width, height int, effort Effort) []byte {
 	return slices.MinFunc(results, func(a, b []byte) int { return len(a) - len(b) })
 }
 
+// EstimateRaw returns about how many bytes EncodeRaw makes, which is good enough
+// to compare variants of an image.
+func EstimateRaw(pix []uint32, width, height int) int {
+	e := (&encoder{pix, width, height, EffortDefault}).sample()
+	return e.trialSize(e.plans(palette(e.pix))[0])
+}
+
 type encoder struct {
 	pix           []uint32
 	width, height int
@@ -153,8 +160,7 @@ func (e *encoder) plans(colors []uint32) []plan {
 			par.Do(par.Workers(2), 2, func(i int) {
 				p := trials[i]
 				p.tileBits++
-				p.regionBits = min(p.regionBits+2, 9)
-				sizes[i] = len(s.encode(p))
+				sizes[i] = s.trialSize(p)
 			})
 			if sizes[1] < sizes[0] {
 				first = other
@@ -197,6 +203,13 @@ func (e *encoder) sample() *encoder {
 		s.height += band
 	}
 	return &s
+}
+
+// trialSize returns the size with large regions. That hardly affects how plans
+// compare, but saves clustering.
+func (e *encoder) trialSize(p plan) int {
+	p.regionBits = 9
+	return len(e.encode(p))
 }
 
 func (e *encoder) encode(p plan) []byte {

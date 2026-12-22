@@ -67,7 +67,7 @@ func (d *decoder) filterRow(mbs []decodedMB, y int) {
 		}
 		outer := dsp.Edge{Limit: uint8(f.limit + 4), Interior: uint8(f.interior), Variance: uint8(f.variance), Outer: true}
 		inner := dsp.Edge{Limit: uint8(f.limit), Interior: uint8(f.interior), Variance: uint8(f.variance)}
-		// Chroma planes are filtered together, luma in two halves.
+		// Chroma planes are filtered together, as are the halves of vertical luma edges.
 		if x > 0 {
 			dsp.FilterColumns(p.Y[oY-4:], p.Y[oY-4+8*stY:], stY, outer)
 			dsp.FilterColumns(p.U[oC-4:], p.V[oC-4:], stC, outer)
@@ -79,12 +79,12 @@ func (d *decoder) filterRow(mbs []decodedMB, y int) {
 			dsp.FilterColumns(p.U[oC:], p.V[oC:], stC, inner)
 		}
 		if y > 0 {
-			dsp.FilterRows(p.Y[oY-4*stY:], p.Y[oY-4*stY+8:], stY, outer)
+			dsp.FilterRow(p.Y[oY-4*stY:], stY, outer)
 			dsp.FilterRows(p.U[oC-4*stC:], p.V[oC-4*stC:], stC, outer)
 		}
 		if f.inner {
 			for i := 0; i < 12; i += 4 {
-				dsp.FilterRows(p.Y[oY+i*stY:], p.Y[oY+i*stY+8:], stY, inner)
+				dsp.FilterRow(p.Y[oY+i*stY:], stY, inner)
 			}
 			dsp.FilterRows(p.U[oC:], p.V[oC:], stC, inner)
 		}

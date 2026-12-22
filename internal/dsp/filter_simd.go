@@ -47,6 +47,27 @@ func filterRowsSIMD(a, b []byte, stride int, e Edge) {
 	store8x2(a[5*stride:], b[5*stride:], q1)
 }
 
+func filterRowSIMD(p []byte, stride int, e Edge) {
+	p = p[:7*stride+16]
+	p3, p2, p1, p0 := load16(p), load16(p[stride:]), load16(p[2*stride:]), load16(p[3*stride:])
+	q0, q1, q2, q3 := load16(p[4*stride:]), load16(p[5*stride:]), load16(p[6*stride:]), load16(p[7*stride:])
+	mask, steep := edgeMasks(p3, p2, p1, p0, q0, q1, q2, q3, e)
+	if mask.None() {
+		return
+	}
+	if e.Outer {
+		p2, p1, p0, q0, q1, q2 = filterOuter(p2, p1, p0, q0, q1, q2, mask, steep)
+		p2.StoreArray((*[16]byte)(p[stride:]))
+		q2.StoreArray((*[16]byte)(p[6*stride:]))
+	} else {
+		p1, p0, q0, q1 = filterInner(p1, p0, q0, q1, mask, steep)
+	}
+	p1.StoreArray((*[16]byte)(p[2*stride:]))
+	p0.StoreArray((*[16]byte)(p[3*stride:]))
+	q0.StoreArray((*[16]byte)(p[4*stride:]))
+	q1.StoreArray((*[16]byte)(p[5*stride:]))
+}
+
 func filterColumnsSIMD(a, b []byte, stride int, e Edge) {
 	a, b = a[:7*stride+8], b[:7*stride+8]
 	r0, r1 := load8x2(a, b), load8x2(a[stride:], b[stride:])

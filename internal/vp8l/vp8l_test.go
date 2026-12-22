@@ -85,3 +85,32 @@ func decode(data []byte) (pix []uint32, c Config, err error) {
 	}
 	return pix, c, err
 }
+
+// TestMergedCost compares the cost of merging two histograms with that of the
+// merged one.
+func TestMergedCost(t *testing.T) {
+	r := rand.New(rand.NewPCG(5, 6))
+	for range 2000 {
+		var h [2]*histogram
+		for i := range h {
+			h[i] = newHistogram(0)
+			for range r.IntN(400) {
+				h[i].counts[r.IntN(len(h[i].counts))] += uint32(r.IntN(50))
+			}
+			for range r.IntN(5) { // make runs, also at the ends of parts
+				k := []int{0, histBlue - 9, histBlue, histDist, histGreen - 9, len(h[i].counts) - 9}[r.IntN(6)]
+				for range r.IntN(9) {
+					h[i].counts[k]++
+					k++
+				}
+			}
+			h[i].updateCost()
+		}
+		got := h[0].mergedCost(h[1], maxCost)
+		h[0].merge(h[1])
+		h[0].updateCost()
+		if d := got - h[0].cost; d > 0.5 || d < -0.5 {
+			t.Fatalf("merged cost %f, want %f", got, h[0].cost)
+		}
+	}
+}

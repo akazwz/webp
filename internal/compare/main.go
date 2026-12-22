@@ -1,11 +1,12 @@
 // Compare measures this library against the cwebp and dwebp tools of libwebp.
 //
-//	go run ./internal/compare [-only regexp] [image files]
+//	go run ./internal/compare [-only regexp] [-mt] [image files]
 //
 // Without arguments it uses a synthetic image. Animated GIF files are compared
 // with gif2webp. Times are the best of a few runs. Those of libwebp are what its
-// tools report for the coding alone, without starting up and accessing files. Quality is measured in RGB on what
-// dwebp decodes, for both encoders.
+// tools report for the coding alone, without starting up and accessing files.
+// They use a single thread, unless -mt is given. This library uses GOMAXPROCS.
+// Quality is measured in RGB on what dwebp decodes, for both encoders.
 package main
 
 import (
@@ -47,6 +48,8 @@ var settings = []setting{
 	{"lossless, default", webp.Options{Lossless: true}, []string{"-lossless", "-exact", "-q", "75", "-m", "4"}},
 	{"lossless, best", webp.Options{Lossless: true, Compression: webp.BestCompression}, []string{"-lossless", "-exact", "-q", "100", "-m", "6"}},
 }
+
+var threads = flag.Bool("mt", false, "let the tools of libwebp use several threads")
 
 var only = flag.String("only", "", "compare only settings that match this `regexp`")
 
@@ -209,6 +212,9 @@ var reportedTime = regexp.MustCompile(`Time to (?:en|de)code picture: ([0-9.]+)s
 
 // reported runs a tool of libwebp and returns the coding time it prints.
 func reported(tool string, args ...string) (time.Duration, error) {
+	if *threads {
+		args = append([]string{"-mt"}, args...)
+	}
 	out, err := exec.Command(tool, args...).CombinedOutput()
 	if err != nil {
 		return 0, fmt.Errorf("%s: %w\n%s", tool, err, out)

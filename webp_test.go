@@ -268,7 +268,7 @@ func TestLargeImages(t *testing.T) {
 func TestReproducible(t *testing.T) {
 	t.Parallel()
 	m := testimage.WithAlpha(testimage.Photo(400, 300))
-	for i, want := range []uint32{0xd84ff391, 0x21da4636, 0x37b09f84, 0x38c95be1, 0x55ab939d, 0x2f6207c4} {
+	for i, want := range []uint32{0xd84ff391, 0x21da4636, 0x37b09f84, 0xf1edf196, 0x55ab939d, 0x00896b21} {
 		o := Options{Lossless: i%2 != 0, Compression: levels[i/2]}
 		if got := crc32.ChecksumIEEE(encode(t, m, &o)); got != want {
 			t.Errorf("%+v: checksum %#08x, want %#08x", o, got, want)
@@ -285,6 +285,9 @@ func TestProcessors(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(0))
 	for _, m := range []image.Image{testimage.WithAlpha(photo), few} {
 		for i := range 2 * len(levels) {
+			if raceEnabled && levels[i/2] != DefaultCompression {
+				continue // too slow
+			}
 			o := Options{Lossless: i%2 != 0, Compression: levels[i/2]}
 			var data []byte
 			var decoded image.Image

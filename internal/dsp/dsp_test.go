@@ -240,6 +240,12 @@ func TestLoopFiltersMatch(t *testing.T) {
 		if !bytes.Equal(p, q) {
 			t.Fatalf("rows differ for %+v", e)
 		}
+		filterScalar(p, stride, 1, e) // it may change what it has filtered
+		filterScalar(p[8:], stride, 1, e)
+		filterRowSIMD(q, stride, e)
+		if !bytes.Equal(p, q) {
+			t.Fatalf("whole rows differ for %+v", e)
+		}
 		filterScalar(p, 1, stride, e)
 		filterScalar(p[8*stride:], 1, stride, e)
 		filterColumnsSIMD(q, q[8*stride:], stride, e)

@@ -318,7 +318,7 @@ func newCostModel(h *histogram) *costModel {
 	return m
 }
 
-// symbolCosts estimates the length of each symbol's code, like codeCost.
+// symbolCosts estimates the length of each symbol's code, like summary.cost.
 func symbolCosts(out []float32, counts []uint32) {
 	total, peak, used := uint32(0), uint32(0), 0
 	for _, c := range counts {
@@ -370,21 +370,29 @@ var longestOf = func() (t [numLengthCodes]int32) {
 // Chunks are handled separately, so no match goes beyond the end of one.
 func optimalTokens(pix []uint32, width int, m *matches, model *costModel, hits []bool, cacheBits int) []token {
 	parts := make([][]token, (len(pix)+chunkSize-1)/chunkSize)
-	forEachChunk(len(pix), func(i, from, to int) {
-		part := matches{m.dist[from:to], m.length[from:to]}
-		var h []bool
-		if hits != nil {
-			h = hits[from:to]
+	par.Each(par.Workers(len(parts)), len(parts), func() func(int) {
+		size := min(len(pix), chunkSize) + 1
+		costs, steps := make([]float32, size), make([]token, size)
+		return func(i int) {
+			from, to := i*chunkSize, min((i+1)*chunkSize, len(pix))
+			part := matches{m.dist[from:to], m.length[from:to]}
+			var h []bool
+			if hits != nil {
+				h = hits[from:to]
+			}
+			parts[i] = optimalChunk(pix[from:to], width, &part, model, h, cacheBits, costs, steps)
 		}
-		parts[i] = optimalChunk(pix[from:to], width, &part, model, h, cacheBits)
 	})
 	return slices.Concat(parts...)
 }
 
-func optimalChunk(pix []uint32, width int, m *matches, model *costModel, hits []bool, cacheBits int) []token {
+// optimalChunk does this for a chunk. It uses costs and steps, which must have
+// one more element than pix, for the cheapest way to each position: its cost and
+// the last token.
+func optimalChunk(pix []uint32, width int, m *matches, model *costModel, hits []bool, cacheBits int, costs []float32, steps []token) []token {
 	n := len(pix)
-	costs := make([]float32, n+1)
-	steps := make([]token, n+1) // the token that ends at each position
+	costs, steps = costs[:n+1], steps[:n+1]
+	costs[0] = 0
 	for i := 1; i <= n; i++ {
 		costs[i] = math.MaxFloat32
 	}

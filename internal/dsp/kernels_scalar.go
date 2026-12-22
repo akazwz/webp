@@ -11,6 +11,7 @@ func texture4SIMD(p []byte, out *[4]int32)                     { panic("dsp: no 
 func sse16SIMD(a, b []byte, rows int) int                      { panic("dsp: no SIMD") }
 func sse4SIMD(a, b []byte, out *[4]int32)                      { panic("dsp: no SIMD") }
 
+func filterRowSIMD(p []byte, stride int, e Edge)          { panic("dsp: no SIMD") }
 func filterRowsSIMD(a, b []byte, stride int, e Edge)      { panic("dsp: no SIMD") }
 func filterColumnsSIMD(a, b []byte, stride int, e Edge)   { panic("dsp: no SIMD") }
 func bins4SIMD(c *[4]Block)                               { panic("dsp: no SIMD") }
