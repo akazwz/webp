@@ -170,11 +170,53 @@ func newPicture(m image.Image) (*vp8.Picture, []byte) {
 			u[x], v[x] = chroma(c[0], c[1], c[2])
 		}
 	}
-	p.Extend()
 	if opaque {
 		alpha = nil
+	} else {
+		hideTransparent(p, alpha)
 	}
+	p.Extend()
 	return p, alpha
+}
+
+// hideTransparent makes areas flat that are fully transparent, as their colors
+// do not matter. Each takes over the colors of the area to its left.
+func hideTransparent(p *vp8.Picture, alpha []byte) {
+	const size = 8 // of a luma area, half of that for chroma
+	stride := p.Stride()
+	fill := func(plane []byte, stride, w, h int, v byte) {
+		for y := range h {
+			row := plane[y*stride:][:w]
+			for x := range row {
+				row[x] = v
+			}
+		}
+	}
+	for y := 0; y < p.Height; y += size {
+		h := min(size, p.Height-y)
+		hidden := false
+		var c [3]byte
+		for x := 0; x < p.Width; x += size {
+			w := min(size, p.Width-x)
+			visible := byte(0)
+			for i := range h {
+				for _, a := range alpha[(y+i)*p.Width+x:][:w] {
+					visible |= a
+				}
+			}
+			if visible != 0 {
+				hidden = false
+				continue
+			}
+			py, pu, pv := p.Y[y*stride+x:], p.U[y/2*(stride/2)+x/2:], p.V[y/2*(stride/2)+x/2:]
+			if !hidden {
+				c, hidden = [3]byte{py[0], pu[0], pv[0]}, true
+			}
+			fill(py, stride, w, h, c[0])
+			fill(pu, stride/2, (w+1)/2, (h+1)/2, c[1])
+			fill(pv, stride/2, (w+1)/2, (h+1)/2, c[2])
+		}
+	}
 }
 
 func isOpaque(m image.Image) bool {
@@ -208,6 +250,49 @@ var limitedY, limitedC = func() (ly, lc [256]byte) {
 	}
 	return
 }()
+
+// toNRGBA converts to RGB, interpolating the chroma samples. If alpha is nil,
+// the result is opaque.
+func toNRGBA(p *vp8.Picture, alpha []byte) *image.NRGBA {
+	w, h := p.Width, p.Height
+	m := image.NewNRGBA(image.Rect(0, 0, w, h))
+	cw, ch := (w+1)/2, (h+1)/2
+	stride := p.Stride()
+	us, vs := make([]int32, cw), make([]int32, cw)
+	for y := range h {
+		// The closest chroma samples weigh three times as much as the second
+		// closest, in both directions.
+		near := y / 2
+		far := min(max(near-1+y&1*2, 0), ch-1)
+		u0, u1 := p.U[near*stride/2:][:cw], p.U[far*stride/2:][:cw]
+		v0, v1 := p.V[near*stride/2:][:cw], p.V[far*stride/2:][:cw]
+		for x := range us {
+			us[x], vs[x] = 3*int32(u0[x])+int32(u1[x]), 3*int32(v0[x])+int32(v1[x])
+		}
+		row, out := p.Y[y*stride:][:w], m.Pix[y*m.Stride:][:4*w]
+		for x, l := range row {
+			near := x / 2
+			far := min(max(near-1+x&1*2, 0), cw-1)
+			u, v := (3*us[near]+us[far]+8)>>4, (3*vs[near]+vs[far]+8)>>4
+			// BT.601 limited range with 14 fractional bits, in two steps.
+			l := int32(l) * 19077 >> 8
+			q := out[4*x:][:4]
+			q[0] = clampFixed(l + v*26149>>8 - 14234)
+			q[1] = clampFixed(l - u*6419>>8 - v*13320>>8 + 8708)
+			q[2] = clampFixed(l + u*33050>>8 - 17685)
+			q[3] = 255
+		}
+		if alpha != nil {
+			for x, a := range alpha[y*w:][:w] {
+				out[4*x+3] = a
+			}
+		}
+	}
+	return m
+}
+
+// clampFixed rounds a number with 6 fractional bits down to a byte.
+func clampFixed(v int32) byte { return byte(min(max(v>>6, 0), 255)) }
 
 func toYCbCr(p *vp8.Picture) *image.YCbCr {
 	w, h := p.Width, p.Height

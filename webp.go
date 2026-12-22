@@ -1,6 +1,7 @@
 // Package webp implements a WebP image encoder and decoder in pure Go.
 //
-// It handles still images, lossy and lossless, with or without transparency.
+// It handles still images and animations, lossy and lossless, with or without
+// transparency.
 // Importing the package makes image.Decode recognize WebP.
 //
 // The formats are specified in RFC 9649 (container and lossless) and RFC 6386
@@ -8,6 +9,7 @@
 package webp
 
 import (
+	"bytes"
 	"encoding/binary"
 	"image"
 	"image/color"
@@ -69,54 +71,105 @@ func (e encodeError) Error() string { return "webp: " + string(e) }
 //
 // Colors have 8 bits per channel. Transparency is always lossless.
 func Encode(w io.Writer, m image.Image, o *Options) error {
-	var opts Options
-	if o != nil {
-		opts = *o
-	}
-	if opts.Quality == 0 {
-		opts.Quality = DefaultQuality
-	}
-	if opts.Quality < 1 || opts.Quality > 100 {
-		return encodeError("quality out of range")
-	}
-	var lossy vp8.Effort
-	var lossless vp8l.Effort
-	switch opts.Compression {
-	case DefaultCompression:
-		lossy, lossless = vp8.EffortDefault, vp8l.EffortDefault
-	case BestSpeed:
-		lossy, lossless = vp8.EffortFast, vp8l.EffortFast
-	case BestCompression:
-		lossy, lossless = vp8.EffortBest, vp8l.EffortBest
-	default:
-		return encodeError("unknown compression level")
+	s, err := newSettings(o)
+	if err != nil {
+		return err
 	}
 	width, height := m.Bounds().Dx(), m.Bounds().Dy()
+	if err := checkSize(width, height); err != nil {
+		return err
+	}
+	e, err := encodeImage(m, s)
+	if err != nil {
+		return err
+	}
+	var c container
+	if e.alpha != nil {
+		c.addHeader(flagAlpha, width, height)
+	}
+	e.addTo(&c)
+	_, err = w.Write(c.bytes())
+	return err
+}
+
+// settings are validated options.
+type settings struct {
+	Options
+	lossy    vp8.Effort
+	lossless vp8l.Effort
+}
+
+func newSettings(o *Options) (settings, error) {
+	var s settings
+	if o != nil {
+		s.Options = *o
+	}
+	if s.Quality == 0 {
+		s.Quality = DefaultQuality
+	}
+	if s.Quality < 1 || s.Quality > 100 {
+		return s, encodeError("quality out of range")
+	}
+	switch s.Compression {
+	case DefaultCompression:
+		s.lossy, s.lossless = vp8.EffortDefault, vp8l.EffortDefault
+	case BestSpeed:
+		s.lossy, s.lossless = vp8.EffortFast, vp8l.EffortFast
+	case BestCompression:
+		s.lossy, s.lossless = vp8.EffortBest, vp8l.EffortBest
+	default:
+		return s, encodeError("unknown compression level")
+	}
+	return s, nil
+}
+
+func checkSize(width, height int) error {
 	if width < 1 || height < 1 || width > MaxDimension || height > MaxDimension {
 		return encodeError("image dimensions out of range")
 	}
+	return nil
+}
 
-	var c container
-	if opts.Lossless {
-		c.add("VP8L", vp8l.Encode(packedPixels(m), width, height, lossless))
-	} else {
-		pic, alpha := newPicture(m)
-		if alpha != nil {
-			var x [10]byte
-			x[0] = flagAlpha
-			putUint24(x[4:], width-1)
-			putUint24(x[7:], height-1)
-			c.add("VP8X", x[:])
-			c.add("ALPH", encodeAlpha(alpha, width, height, lossless))
+// An encoded image is what goes into the chunks of a still image or a frame.
+type encoded struct {
+	lossless bool
+	data     []byte
+	alpha    []byte // of lossy images, nil if opaque
+	hasAlpha bool
+}
+
+func encodeImage(m image.Image, s settings) (encoded, error) {
+	width, height := m.Bounds().Dx(), m.Bounds().Dy()
+	if s.Lossless {
+		pix := packedPixels(m)
+		e := encoded{lossless: true, data: vp8l.Encode(pix, width, height, s.lossless)}
+		for _, p := range pix {
+			e.hasAlpha = e.hasAlpha || p>>24 != 255
 		}
-		data, err := vp8.Encode(pic, vp8.Options{Quality: float64(opts.Quality), Effort: lossy})
-		if err != nil {
-			return encodeError(err.Error())
-		}
-		c.add("VP8 ", data)
+		return e, nil
 	}
-	_, err := w.Write(c.bytes())
-	return err
+	var e encoded
+	pic, alpha := newPicture(m)
+	if alpha != nil {
+		e.hasAlpha = true
+		e.alpha = encodeAlpha(alpha, width, height, s.lossless)
+	}
+	var err error
+	if e.data, err = vp8.Encode(pic, vp8.Options{Quality: float64(s.Quality), Effort: s.lossy}); err != nil {
+		return e, encodeError(err.Error())
+	}
+	return e, nil
+}
+
+func (e *encoded) addTo(c *container) {
+	if e.lossless {
+		c.add("VP8L", e.data)
+		return
+	}
+	if e.alpha != nil {
+		c.add("ALPH", e.alpha)
+	}
+	c.add("VP8 ", e.data)
 }
 
 // Flags in a VP8X chunk.
@@ -143,6 +196,15 @@ func (c *container) add(id string, data []byte) {
 	}
 }
 
+// addHeader adds the chunk that has to come first unless there is only an image.
+func (c *container) addHeader(flags byte, width, height int) {
+	var x [10]byte
+	x[0] = flags
+	putUint24(x[4:], width-1)
+	putUint24(x[7:], height-1)
+	c.add("VP8X", x[:])
+}
+
 func (c *container) bytes() []byte {
 	binary.LittleEndian.PutUint32(c.buf[4:], uint32(len(c.buf)-8))
 	return c.buf
@@ -153,37 +215,33 @@ func uint24(b []byte) int       { return int(b[0]) | int(b[1])<<8 | int(b[2])<<1
 
 // Decode reads a WebP image from r. The result is an *image.NRGBA for lossless
 // images. For lossy ones it is an *image.YCbCr, or an *image.NYCbCrA if there
-// is transparency.
+// is transparency. For animations it is the first frame, as an *image.NRGBA.
 //
 // A small file can hold an image of up to 16384x16384 pixels. Check the
 // dimensions with DecodeConfig before decoding untrusted input.
 func Decode(r io.Reader) (image.Image, error) {
-	f, err := readFile(r, false)
+	f, err := readFile(r, readFirst)
 	if err != nil {
 		return nil, err
 	}
-	if f.lossless {
-		pix, c, err := vp8l.Decode(f.data)
-		if err != nil {
-			return nil, FormatError(err.Error())
+	if f.animated {
+		c := newCanvas(f.width, f.height)
+		if err := c.draw(&f.frames[0]); err != nil {
+			return nil, err
 		}
-		m := image.NewNRGBA(image.Rect(0, 0, c.Width, c.Height))
-		for i, p := range pix {
-			binary.BigEndian.PutUint32(m.Pix[4*i:], p<<8|p>>24)
-		}
-		return m, nil
+		return c.m, nil
 	}
-	pic, err := vp8.Decode(f.data)
+	d := &f.frames[0]
+	if d.lossless {
+		return d.decodeLossless()
+	}
+	pic, alpha, err := d.decodeLossy()
 	if err != nil {
-		return nil, FormatError(err.Error())
+		return nil, err
 	}
 	m := toYCbCr(pic)
-	if f.alpha == nil {
+	if alpha == nil {
 		return m, nil
-	}
-	alpha, err := decodeAlpha(f.alpha, pic.Width, pic.Height)
-	if err != nil {
-		return nil, err
 	}
 	return &image.NYCbCrA{YCbCr: *m, A: alpha, AStride: pic.Width}, nil
 }
@@ -191,15 +249,15 @@ func Decode(r io.Reader) (image.Image, error) {
 // DecodeConfig returns the color model and dimensions of a WebP image without
 // decoding it.
 func DecodeConfig(r io.Reader) (image.Config, error) {
-	f, err := readFile(r, true)
+	f, err := readFile(r, readConfig)
 	if err != nil {
 		return image.Config{}, err
 	}
 	c := image.Config{ColorModel: color.YCbCrModel, Width: f.width, Height: f.height}
 	switch {
-	case f.lossless:
+	case f.animated || f.frames[0].lossless:
 		c.ColorModel = color.NRGBAModel
-	case f.alpha != nil:
+	case f.frames[0].alpha != nil:
 		c.ColorModel = color.NYCbCrAModel
 	}
 	return c, nil
@@ -208,14 +266,54 @@ func DecodeConfig(r io.Reader) (image.Config, error) {
 // A file holds the parts of a WebP file needed for decoding.
 type file struct {
 	width, height int
-	lossless      bool
-	data          []byte // the image chunk, or just its start
-	alpha         []byte // nil if absent
+	animated      bool
+	loopCount     int
+	frames        []frame // one for still images
 }
 
-// readFile reads the chunks up to the image. If configOnly is set, it keeps
-// just enough of them to tell the format.
-func readFile(r io.Reader, configOnly bool) (*file, error) {
+// A frame is an image and its place in an animation.
+type frame struct {
+	x, y, width, height int
+	delay               int  // in milliseconds
+	overwrite           bool // replace the canvas instead of drawing over it
+	dispose             bool // clear the area afterwards
+	lossless            bool
+	data                []byte // the image chunk, or just its start
+	alpha               []byte // nil if absent
+}
+
+func (f *frame) decodeLossless() (*image.NRGBA, error) {
+	pix, c, err := vp8l.Decode(f.data)
+	if err != nil {
+		return nil, FormatError(err.Error())
+	}
+	m := image.NewNRGBA(image.Rect(0, 0, c.Width, c.Height))
+	for i, p := range pix {
+		binary.BigEndian.PutUint32(m.Pix[4*i:], p<<8|p>>24)
+	}
+	return m, nil
+}
+
+func (f *frame) decodeLossy() (pic *vp8.Picture, alpha []byte, err error) {
+	if pic, err = vp8.Decode(f.data); err != nil {
+		return nil, nil, FormatError(err.Error())
+	}
+	if f.alpha != nil {
+		alpha, err = decodeAlpha(f.alpha, pic.Width, pic.Height)
+	}
+	return pic, alpha, err
+}
+
+// What readFile reads.
+type readMode int
+
+const (
+	readConfig readMode = iota // just enough to tell the format
+	readFirst                  // the first frame
+	readAll
+)
+
+func readFile(r io.Reader, mode readMode) (*file, error) {
 	var h [containerHeader]byte
 	if _, err := io.ReadFull(r, h[:]); err != nil {
 		return nil, unexpected(err)
@@ -223,90 +321,208 @@ func readFile(r io.Reader, configOnly bool) (*file, error) {
 	if string(h[:4]) != "RIFF" || string(h[8:]) != "WEBP" {
 		return nil, FormatError("not a WebP file")
 	}
-	remaining := int64(binary.LittleEndian.Uint32(h[4:])) - 4
+	chunks := &chunkReader{r: r, remaining: int64(binary.LittleEndian.Uint32(h[4:])) - 4}
+	id, size, err := chunks.next()
+	if err != nil {
+		return nil, err
+	}
 	f := new(file)
-	extended, hasAlpha := false, false
-	canvasWidth, canvasHeight := 0, 0
-	for first := true; ; first = false {
-		if _, err := io.ReadFull(r, h[:8]); err != nil {
-			return nil, unexpected(err)
+	if id != "VP8X" {
+		var still frame
+		if err := still.read(chunks, id, size, mode, false); err != nil {
+			return nil, err
 		}
-		size := int64(binary.LittleEndian.Uint32(h[4:]))
-		if remaining -= 8 + size; remaining < 0 {
-			return nil, FormatError("chunk exceeds the file size")
+		f.width, f.height, f.frames = still.width, still.height, []frame{still}
+		return f, nil
+	}
+
+	x, err := chunks.read(size)
+	if err != nil {
+		return nil, err
+	}
+	if len(x) < 10 {
+		return nil, FormatError("VP8X chunk too short")
+	}
+	f.width, f.height = uint24(x[4:])+1, uint24(x[7:])+1
+	if x[0]&flagAnimation == 0 {
+		if id, size, err = chunks.next(); err != nil {
+			return nil, err
 		}
-		padded := size + size&1
-		remaining -= size & 1
-		switch id := string(h[:4]); {
-		case id == "VP8X" && first:
-			x, err := readChunk(r, padded, padded)
-			if err != nil {
+		var still frame
+		if err := still.read(chunks, id, size, mode, x[0]&flagAlpha != 0); err != nil {
+			return nil, err
+		}
+		if still.width != f.width || still.height != f.height {
+			return nil, FormatError("image does not match the canvas")
+		}
+		f.frames = []frame{still}
+		return f, nil
+	}
+
+	f.animated = true
+	if max(f.width, f.height) > maxCanvas {
+		return nil, UnsupportedError("animation larger than 16384 pixels")
+	}
+	if mode == readConfig {
+		return f, nil
+	}
+	for chunks.remaining > 0 {
+		id, size, err := chunks.next()
+		if err != nil {
+			return nil, err
+		}
+		if id != "ANIM" && id != "ANMF" {
+			if err := chunks.skip(size); err != nil {
 				return nil, err
 			}
-			if len(x) < 10 {
-				return nil, FormatError("VP8X chunk too short")
+			continue
+		}
+		data, err := chunks.read(size)
+		if err != nil {
+			return nil, err
+		}
+		if id == "ANIM" {
+			if len(data) < 6 {
+				return nil, FormatError("ANIM chunk too short")
 			}
-			if x[0]&flagAnimation != 0 {
-				return nil, UnsupportedError("animation")
-			}
-			extended, hasAlpha = true, x[0]&flagAlpha != 0
-			canvasWidth, canvasHeight = uint24(x[4:])+1, uint24(x[7:])+1
-		case id == "ALPH" && extended && f.alpha == nil:
-			keep := padded
-			if configOnly {
-				keep = 0
-			}
-			data, err := readChunk(r, padded, keep)
-			if err != nil {
-				return nil, err
-			}
-			if hasAlpha {
-				f.alpha = data[:min(size, keep)]
-			}
+			f.loopCount = int(binary.LittleEndian.Uint16(data[4:]))
+			continue
+		}
+		var a frame
+		if err := a.parse(data); err != nil {
+			return nil, err
+		}
+		if a.x+a.width > f.width || a.y+a.height > f.height {
+			return nil, FormatError("frame exceeds the canvas")
+		}
+		f.frames = append(f.frames, a)
+		if mode == readFirst {
+			break
+		}
+	}
+	if len(f.frames) == 0 {
+		return nil, FormatError("animation without frames")
+	}
+	return f, nil
+}
+
+// maxCanvas is the largest dimension of still images.
+const maxCanvas = 1 << 14
+
+// parse reads the content of an ANMF chunk.
+func (f *frame) parse(data []byte) error {
+	const header = 16
+	if len(data) < header {
+		return FormatError("ANMF chunk too short")
+	}
+	f.x, f.y = 2*uint24(data), 2*uint24(data[3:])
+	width, height := uint24(data[6:])+1, uint24(data[9:])+1
+	f.delay = uint24(data[12:])
+	f.dispose, f.overwrite = data[15]&frameDispose != 0, data[15]&frameOverwrite != 0
+	chunks := &chunkReader{r: bytes.NewReader(data[header:]), remaining: int64(len(data) - header)}
+	id, size, err := chunks.next()
+	if err == nil {
+		err = f.read(chunks, id, size, readFirst, true)
+	}
+	if err == io.ErrUnexpectedEOF {
+		return FormatError("incomplete frame")
+	}
+	if err == nil && (f.width != width || f.height != height) {
+		return FormatError("image does not match the frame")
+	}
+	return err
+}
+
+// read reads chunks up to the image, given the header of the first one. If
+// useAlpha is not set, it ignores an alpha chunk.
+func (f *frame) read(chunks *chunkReader, id string, size int64, mode readMode, useAlpha bool) error {
+	for {
+		switch {
 		case id == "VP8 " || id == "VP8L":
-			// The padding after the last chunk is often missing.
-			keep := size
-			if configOnly {
-				keep = min(size, 10)
+			if mode == readConfig {
+				size = min(size, 10)
 			}
-			data := []byte(nil)
 			var err error
-			if data, err = readPrefix(r, keep); err != nil {
-				return nil, err
+			// The padding after the last chunk is often missing.
+			if f.data, err = readPrefix(chunks.r, size); err != nil {
+				return err
 			}
-			f.data = data
 			if id == "VP8L" {
 				f.lossless = true
-				c, err := vp8l.DecodeConfig(data)
+				c, err := vp8l.DecodeConfig(f.data)
 				if err != nil {
-					return nil, FormatError(err.Error())
+					return FormatError(err.Error())
 				}
 				f.width, f.height = c.Width, c.Height
-			} else if f.width, f.height, err = vp8.DecodeConfig(data); err != nil {
-				return nil, FormatError(err.Error())
+			} else if f.width, f.height, err = vp8.DecodeConfig(f.data); err != nil {
+				return FormatError(err.Error())
 			}
-			if extended && (canvasWidth != f.width || canvasHeight != f.height) {
-				return nil, FormatError("image does not match the canvas")
+			return nil
+		case id == "ALPH" && useAlpha && f.alpha == nil && mode != readConfig:
+			var err error
+			if f.alpha, err = chunks.read(size); err != nil {
+				return err
 			}
-			return f, nil
-		default: // metadata
-			if _, err := readChunk(r, padded, 0); err != nil {
-				return nil, err
+		default:
+			if id == "ALPH" && useAlpha && f.alpha == nil {
+				f.alpha = []byte{}
 			}
+			if err := chunks.skip(size); err != nil {
+				return err
+			}
+		}
+		var err error
+		if id, size, err = chunks.next(); err != nil {
+			return err
 		}
 	}
 }
 
-// readChunk reads size bytes and returns the first keep of them.
-func readChunk(r io.Reader, size, keep int64) ([]byte, error) {
-	data, err := readPrefix(r, keep)
+// A chunkReader reads the chunks of a RIFF file or of a frame.
+type chunkReader struct {
+	r         io.Reader
+	remaining int64
+}
+
+// next reads a chunk header. The content must be read or skipped after that.
+func (c *chunkReader) next() (id string, size int64, err error) {
+	var h [8]byte
+	if _, err := io.ReadFull(c.r, h[:]); err != nil {
+		return "", 0, unexpected(err)
+	}
+	size = int64(binary.LittleEndian.Uint32(h[4:]))
+	if c.remaining -= 8 + size; c.remaining < 0 {
+		return "", 0, FormatError("chunk exceeds the file size")
+	}
+	return string(h[:4]), size, nil
+}
+
+// read reads the content of a chunk and the padding.
+func (c *chunkReader) read(size int64) ([]byte, error) {
+	data, err := readPrefix(c.r, size)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := io.CopyN(io.Discard, r, size-keep); err != nil {
-		return nil, unexpected(err)
+	return data, c.pad(size)
+}
+
+func (c *chunkReader) skip(size int64) error {
+	if _, err := io.CopyN(io.Discard, c.r, size); err != nil {
+		return unexpected(err)
 	}
-	return data, nil
+	return c.pad(size)
+}
+
+// pad skips the padding of a chunk. It may be missing at the end.
+func (c *chunkReader) pad(size int64) error {
+	if size&1 == 0 || c.remaining == 0 {
+		return nil
+	}
+	c.remaining--
+	if _, err := io.CopyN(io.Discard, c.r, 1); err != nil && c.remaining > 0 {
+		return unexpected(err)
+	}
+	return nil
 }
 
 // readPrefix reads n bytes. It does not trust n when allocating.

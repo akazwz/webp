@@ -3,7 +3,7 @@
 //	go run ./internal/compare [-only regexp] [image files]
 //
 // Without arguments it uses a synthetic image. Times are the best of a few
-// runs. Those of libwebp are what its tools report for the coding alone,
+// runs. Animated GIF files are compared with gif2webp. Times of libwebp are what its tools report for the coding alone,
 // without starting up and accessing files. Quality is measured in RGB on what
 // dwebp decodes, for both encoders.
 package main
@@ -15,7 +15,7 @@ import (
 	"fmt"
 	"image"
 	"image/draw"
-	_ "image/gif"
+	"image/gif"
 	_ "image/jpeg"
 	_ "image/png"
 	"log"
@@ -25,6 +25,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"webp"
@@ -80,6 +81,22 @@ func run(dir string, files []string) error {
 		f, err := os.Open(name)
 		if err != nil {
 			return err
+		}
+		if strings.EqualFold(filepath.Ext(name), ".gif") {
+			g, err := gif.DecodeAll(f)
+			f.Close()
+			if err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+			if len(g.Image) > 1 {
+				if err := compareAnimation(dir, name, g); err != nil {
+					return fmt.Errorf("%s: %w", name, err)
+				}
+				continue
+			}
+			if f, err = os.Open(name); err != nil {
+				return err
+			}
 		}
 		m, _, err := image.Decode(f)
 		f.Close()

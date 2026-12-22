@@ -46,10 +46,15 @@ func PSNR(a, b image.Image) float64 {
 	sum, n := 0.0, 0.0
 	r := a.Bounds()
 	d := b.Bounds().Min.Sub(r.Min)
+	at := func(m image.Image, x, y int) color.NRGBA {
+		if m, ok := m.(*image.NRGBA); ok {
+			return m.NRGBAAt(x, y)
+		}
+		return color.NRGBAModel.Convert(m.At(x, y)).(color.NRGBA)
+	}
 	for y := r.Min.Y; y < r.Max.Y; y++ {
 		for x := r.Min.X; x < r.Max.X; x++ {
-			p := color.NRGBAModel.Convert(a.At(x, y)).(color.NRGBA)
-			q := color.NRGBAModel.Convert(b.At(x+d.X, y+d.Y)).(color.NRGBA)
+			p, q := at(a, x, y), at(b, x+d.X, y+d.Y)
 			if p.A == 0 {
 				continue
 			}
@@ -63,4 +68,29 @@ func PSNR(a, b image.Image) float64 {
 		return 99
 	}
 	return 10 * math.Log10(255*255*n/sum)
+}
+
+// Animation returns n images of a square and a translucent disc that move over a
+// photo, or over nothing if transparent is set.
+func Animation(w, h, n int, transparent bool) []*image.NRGBA {
+	images := make([]*image.NRGBA, n)
+	photo := Photo(w, h)
+	for i := range images {
+		m := image.NewNRGBA(image.Rect(0, 0, w, h))
+		if !transparent {
+			copy(m.Pix, photo.Pix)
+		}
+		for y := range h {
+			for x := range w {
+				if x >= 3*i && x < 3*i+w/4 && y >= h/4 && y < h/2 {
+					m.SetNRGBA(x, y, color.NRGBA{200, uint8(4 * (x - 3*i)), 40, 255})
+				}
+				if dx, dy := x-w*3/4+2*i, y-h*2/3; transparent && dx*dx+dy*dy < h*h/25 {
+					m.SetNRGBA(x, y, color.NRGBA{40, 90, 220, 140})
+				}
+			}
+		}
+		images[i] = m
+	}
+	return images
 }

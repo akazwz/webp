@@ -2,14 +2,12 @@ package webp
 
 import (
 	"bytes"
-	"errors"
 	"hash/crc32"
 	"image"
 	"image/color"
 	"image/draw"
 	"io"
 	"os"
-	"strings"
 	"sync"
 	"testing"
 
@@ -216,11 +214,6 @@ func TestDecodeErrors(t *testing.T) {
 				t.Fatalf("EOF for the first %d bytes", n)
 			}
 		}
-	}
-	var u UnsupportedError
-	animated := "RIFF\x16\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00"
-	if _, err := Decode(strings.NewReader(animated)); !errors.As(err, &u) {
-		t.Errorf("animation: %v", err)
 	}
 }
 

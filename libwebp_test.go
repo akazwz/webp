@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"webp/internal/testimage"
@@ -27,6 +28,9 @@ func TestAgainstLibwebp(t *testing.T) {
 		t.Fatal("no samples", err)
 	}
 	for _, name := range samples {
+		if strings.HasPrefix(filepath.Base(name), "animation") {
+			continue // dwebp decodes only still images
+		}
 		t.Run(filepath.Base(name), func(t *testing.T) {
 			t.Parallel()
 			data, err := os.ReadFile(name)
@@ -53,10 +57,11 @@ func TestAgainstLibwebp(t *testing.T) {
 }
 
 func compareWithDwebp(t *testing.T, dwebp string, data []byte) {
-	f, err := readFile(bytes.NewReader(data), false)
+	c, err := readFile(bytes.NewReader(data), readFirst)
 	if err != nil {
 		t.Fatal(err)
 	}
+	f := &c.frames[0]
 	format, got := "-yuv", []byte(nil)
 	if f.lossless {
 		format, got = "-pam", decode(t, data).(*image.NRGBA).Pix
@@ -98,5 +103,52 @@ func compareWithDwebp(t *testing.T, dwebp string, data []byte) {
 	}
 	if !bytes.HasPrefix(want, got) {
 		t.Error("dwebp decodes something else")
+	}
+}
+
+// TestAnimationAgainstLibwebp checks that libwebp finds the frames in what
+// EncodeAll writes, and that it decodes them to the same RGB values.
+func TestAnimationAgainstLibwebp(t *testing.T) {
+	t.Parallel()
+	for _, tool := range []string{"webpmux", "dwebp"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip(tool, "is not installed")
+		}
+	}
+	for name, a := range testAnimations() {
+		for _, lossless := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/lossless=%v", name, lossless), func(t *testing.T) {
+				t.Parallel()
+				data := encodeAll(t, a, &Options{Lossless: lossless})
+				dir := t.TempDir()
+				in, single, out := filepath.Join(dir, "in.webp"), filepath.Join(dir, "frame.webp"), filepath.Join(dir, "out.pam")
+				if err := os.WriteFile(in, data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				f, err := readFile(bytes.NewReader(data), readAll)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i := range f.frames {
+					if msg, err := exec.Command("webpmux", "-get", "frame", fmt.Sprint(i+1), in, "-o", single).CombinedOutput(); err != nil {
+						t.Fatalf("webpmux: %v\n%s", err, msg)
+					}
+					if msg, err := exec.Command("dwebp", single, "-pam", "-o", out).CombinedOutput(); err != nil {
+						t.Fatalf("dwebp: %v\n%s", err, msg)
+					}
+					want, err := os.ReadFile(out)
+					if err != nil {
+						t.Fatal(err)
+					}
+					m, err := f.frames[i].decode()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !bytes.HasSuffix(want, m.Pix) {
+						t.Errorf("dwebp decodes frame %d differently", i)
+					}
+				}
+			})
+		}
 	}
 }

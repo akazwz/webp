@@ -3,7 +3,8 @@
 A WebP encoder and decoder in pure Go: no cgo, no assembly, no dependencies.
 
 - Lossy and lossless encoding, with or without transparency
-- Decoding of all still images; importing the package registers it with `image.Decode`
+- Animations: `EncodeAll` stores only what changes between images
+- Decoding of all images; importing the package registers it with `image.Decode`
 - SIMD on arm64 and amd64 (AVX2) when built with Go 1.28 or later. Go 1.27 and other architectures run scalar code with the same results.
 
 ## Usage
@@ -14,15 +15,19 @@ err = webp.Encode(w, img, &webp.Options{Quality: 90})
 err = webp.Encode(w, img, &webp.Options{Lossless: true})
 
 img, err := webp.Decode(r)
+
+anim, err := webp.DecodeAll(r)
+err = webp.EncodeAll(w, &webp.Animation{Images: images, Delay: delays}, nil)
 ```
 
 `Options.Compression` trades speed for size: `BestSpeed`, `DefaultCompression` or `BestCompression`.
 
-`Decode` returns `*image.YCbCr` for lossy images, `*image.NYCbCrA` if they have transparency, and `*image.NRGBA` for lossless ones.
+`Decode` returns `*image.YCbCr` for lossy images, `*image.NYCbCrA` if they have transparency, and `*image.NRGBA` for lossless ones. For animations it returns the first image. The example of `EncodeAll` shows how to convert a GIF.
 
 ## Limitations
 
-- Animations are not supported.
+- `DecodeAll` returns complete images, which takes four bytes per pixel and image.
+- Animations have no key frames, so players have to decode from the start to jump to an image.
 - `Encode` does not write metadata such as EXIF and ICC profiles, and `Decode` skips it.
 - Images can be up to 16383 pixels wide and high.
 
@@ -34,7 +39,7 @@ img, err := webp.Decode(r)
 mise install
 mise run check                 # lint and test on all targets
 mise run bench                 # speed of this library
-mise run compare [images...]   # size, quality and speed next to libwebp
+mise run compare [images...]   # size, quality and speed next to libwebp; also takes GIF animations
 mise run fuzz
 ```
 

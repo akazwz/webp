@@ -34,13 +34,21 @@ description = "Run all checks"
 depends = ["lint", "test", "test:scalar", "test:amd64", "test:race"]
 
 [tasks.fuzz]
-description = "Fuzz the decoder for 30 seconds"
-run = "go test -run '^$' -fuzz FuzzDecode -fuzztime 30s -parallel 4 ."
+description = "Fuzz the decoders for 30 seconds"
+depends = ["fuzz:still", "fuzz:animation"]
+
+[tasks."fuzz:still"]
+description = "Fuzz Decode for 30 seconds"
+run = "go test -run '^$' -fuzz 'FuzzDecode$' -fuzztime 30s -parallel 3 ."
+
+[tasks."fuzz:animation"]
+description = "Fuzz DecodeAll for 30 seconds"
+run = "go test -run '^$' -fuzz 'FuzzDecodeAll$' -fuzztime 30s -parallel 3 ."
 
 [tasks.bench]
 description = "Measure the speed of this library"
 run = "go test -run '^$' -bench . ."
 
 [tasks.compare]
-description = "Compare size, quality and speed with libwebp; takes image files, and -only to select settings"
+description = "Compare size, quality and speed with libwebp; takes image files including animated GIFs, and -only to select settings"
 run = "go run ./internal/compare"
