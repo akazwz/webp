@@ -1,0 +1,28 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        task: [lint, test, "test:scalar", "test:race"]
+        exclude:
+          - {os: ubuntu-24.04-arm, task: lint}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+      # The decoders of libwebp and its test files, which the tests compare with.
+      - run: mise run reference
+        if: matrix.task != 'lint'
+      - run: mise run ${{ matrix.task }}
