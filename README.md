@@ -38,15 +38,15 @@ Time relative to libwebp (commit 37320dd, with SIMD), in total for 23 photos, sc
 
 | | Lossy encoding | Lossy decoding | Lossless encoding | Lossless decoding |
 |---|---|---|---|---|
-| 1 core | 0.47 | 1.20 | 0.26 | 1.07 |
-| 8 cores, libwebp with `-mt` | 0.12 | 0.81 | 0.13 | 0.71 |
-| 8 cores, libwebp with its default of one thread | 0.11 | 0.65 | 0.10 | 0.73 |
+| 1 core | 0.56 | 1.11 | 0.25 | 1.05 |
+| 8 cores, libwebp with `-mt` | 0.14 | 0.78 | 0.12 | 0.73 |
+| 8 cores, libwebp with its default of one thread | 0.13 | 0.64 | 0.10 | 0.72 |
 
-These are the default settings of both. The files are equally large in total, but the quality of lossy ones is 0.36 dB (PSNR) lower than with libwebp.
+These are the default settings of both. Lossless files are equally large in total. Lossy ones are 1.7% smaller than those of libwebp, with a quality that is 0.27 dB (PSNR) lower.
 
 Large images use up to `GOMAXPROCS` goroutines. That shortens the time for an image, but does not save processor time, so a server that handles many images at once gains little. The output does not depend on the number of processors.
 
-With Go 1.27, and thus without SIMD, lossy images take 2.6 times as long to encode and 2.3 times as long to decode as with Go 1.28. `mise run compare` measures your own images; add `-- -mt` to let libwebp use several threads.
+With Go 1.27, and thus without SIMD, lossy images take 2.6 times as long to encode and 2.4 times as long to decode as with Go 1.28. `mise run compare` measures your own images; add `-- -mt` to let libwebp use several threads.
 
 ## Limitations
 
