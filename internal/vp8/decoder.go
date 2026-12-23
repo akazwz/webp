@@ -1099,22 +1099,33 @@ func (d *reconstructor) reconstruct(mb *decodedMB, res *residual, x, y int) {
 	if y > 0 {
 		d.corner = [3]byte{topIn.y[16*x+15], topIn.u[8*x+7], topIn.v[8*x+7]}
 	}
-	for i := range 16 {
-		row := out[i*stride:]
-		*(*[16]byte)(d.pic.Y[oY+i*stY:]) = [16]byte(row)
-		d.leftY[i] = row[15]
-	}
-	for i := range 8 {
-		rowU := out[i*stride+offU:]
-		rowV := out[i*stride+offV:]
-		*(*[8]byte)(d.pic.U[oC+i*stC:]) = [8]byte(rowU)
-		*(*[8]byte)(d.pic.V[oC+i*stC:]) = [8]byte(rowV)
-		d.leftU[i] = rowU[7]
-		d.leftV[i] = rowV[7]
-	}
+	storeLuma(d.pic.Y[oY:], stY, &d.work, &d.leftY)
+	storeChroma(d.pic.U[oC:], stC, out[offU:], &d.leftU)
+	storeChroma(d.pic.V[oC:], stC, out[offV:], &d.leftV)
 	copy(topOut.y[16*x:][:16], out[15*stride:])
 	copy(topOut.u[8*x:][:8], out[7*stride+offU:])
 	copy(topOut.v[8*x:][:8], out[7*stride+offV:])
+}
+
+// storeLuma copies a macroblock to the picture and its last column to right.
+func storeLuma(dst []byte, dstStride int, work *[workLen]byte, right *[16]byte) {
+	for y := range 16 {
+		row := (*[16]byte)(work[y*stride:])
+		o := y * dstStride
+		*(*[16]byte)(dst[o : o+16 : o+16]) = *row
+		right[y] = row[15]
+	}
+}
+
+// storeChroma is storeLuma for a chroma plane.
+func storeChroma(dst []byte, dstStride int, work []byte, right *[8]byte) {
+	src := (*[7*stride + 8]byte)(work)
+	for y := range 8 {
+		row := (*[8]byte)(src[y*stride:])
+		o := y * dstStride
+		*(*[8]byte)(dst[o : o+8 : o+8]) = *row
+		right[y] = row[7]
+	}
 }
 
 // predictBlocks reconstructs luma with a mode for each 4x4 block.

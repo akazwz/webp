@@ -73,9 +73,7 @@ func (d *decoder) filterRow(mbs []decodedMB, y int) {
 			dsp.FilterColumns(p.U[oC-4:], p.V[oC-4:], stC, outer)
 		}
 		if f.inner {
-			for i := 0; i < 12; i += 4 {
-				dsp.FilterColumns(p.Y[oY+i:], p.Y[oY+i+8*stY:], stY, inner)
-			}
+			dsp.FilterInnerColumns(p.Y[oY:], stY, inner)
 			dsp.FilterColumns(p.U[oC:], p.V[oC:], stC, inner)
 		}
 		if y > 0 {

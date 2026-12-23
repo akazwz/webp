@@ -2,6 +2,7 @@ package vp8
 
 import (
 	"encoding/binary"
+	"math/bits"
 
 	"github.com/akazwz/webp/internal/dsp"
 )
@@ -49,20 +50,63 @@ func fillRow(row []byte, v byte, size int) {
 	}
 }
 
-// fill sets a square block to v.
+// sum8 returns the sum of the first eight samples.
+func sum8(p []byte) int {
+	const low = 0x00ff00ff00ff00ff
+	v := binary.LittleEndian.Uint64(p)
+	return int((v&low + v>>8&low) * 0x0001000100010001 >> 48)
+}
+
+// fill sets a square block to v. Offsets are constant, here and in copyRow,
+// which leaves a single bounds check.
 func fill(dst []byte, v byte, size int) {
-	w := uint64(v) * 0x0101010101010101
 	if size == 16 {
-		for y := range 16 {
-			row := dst[y*stride:][:16]
-			binary.LittleEndian.PutUint64(row, w)
-			binary.LittleEndian.PutUint64(row[8:], w)
-		}
+		dsp.Fill16(dst, v)
 		return
 	}
-	for y := range 8 {
-		binary.LittleEndian.PutUint64(dst[y*stride:], w)
+	w := uint64(v) * 0x0101010101010101
+	d := (*[7*stride + 8]byte)(dst)
+	binary.LittleEndian.PutUint64(d[0*stride:], w)
+	binary.LittleEndian.PutUint64(d[1*stride:], w)
+	binary.LittleEndian.PutUint64(d[2*stride:], w)
+	binary.LittleEndian.PutUint64(d[3*stride:], w)
+	binary.LittleEndian.PutUint64(d[4*stride:], w)
+	binary.LittleEndian.PutUint64(d[5*stride:], w)
+	binary.LittleEndian.PutUint64(d[6*stride:], w)
+	binary.LittleEndian.PutUint64(d[7*stride:], w)
+}
+
+// copyRow sets all rows of a square block to row.
+func copyRow(dst, row []byte, size int) {
+	if size == 16 {
+		d, r := (*[15*stride + 16]byte)(dst), [16]byte(row)
+		*(*[16]byte)(d[0*stride:]) = r
+		*(*[16]byte)(d[1*stride:]) = r
+		*(*[16]byte)(d[2*stride:]) = r
+		*(*[16]byte)(d[3*stride:]) = r
+		*(*[16]byte)(d[4*stride:]) = r
+		*(*[16]byte)(d[5*stride:]) = r
+		*(*[16]byte)(d[6*stride:]) = r
+		*(*[16]byte)(d[7*stride:]) = r
+		*(*[16]byte)(d[8*stride:]) = r
+		*(*[16]byte)(d[9*stride:]) = r
+		*(*[16]byte)(d[10*stride:]) = r
+		*(*[16]byte)(d[11*stride:]) = r
+		*(*[16]byte)(d[12*stride:]) = r
+		*(*[16]byte)(d[13*stride:]) = r
+		*(*[16]byte)(d[14*stride:]) = r
+		*(*[16]byte)(d[15*stride:]) = r
+		return
 	}
+	d, w := (*[7*stride + 8]byte)(dst), binary.LittleEndian.Uint64(row)
+	binary.LittleEndian.PutUint64(d[0*stride:], w)
+	binary.LittleEndian.PutUint64(d[1*stride:], w)
+	binary.LittleEndian.PutUint64(d[2*stride:], w)
+	binary.LittleEndian.PutUint64(d[3*stride:], w)
+	binary.LittleEndian.PutUint64(d[4*stride:], w)
+	binary.LittleEndian.PutUint64(d[5*stride:], w)
+	binary.LittleEndian.PutUint64(d[6*stride:], w)
+	binary.LittleEndian.PutUint64(d[7*stride:], w)
 }
 
 func clip8(v int) byte { return byte(min(max(v, 0), 255)) }
@@ -127,17 +171,7 @@ func predictMode(dst, top, left []byte, corner byte, size, mode int) {
 			fill(dst, 127, size)
 			return
 		}
-		if size == 16 {
-			row := [16]byte(top)
-			for y := range size {
-				*(*[16]byte)(dst[y*stride:]) = row
-			}
-			return
-		}
-		row := [8]byte(top)
-		for y := range size {
-			*(*[8]byte)(dst[y*stride:]) = row
-		}
+		copyRow(dst, top, size)
 	case mode == modeH, mode == modeTM:
 		if left == nil {
 			fill(dst, 129, size)
@@ -148,16 +182,17 @@ func predictMode(dst, top, left []byte, corner byte, size, mode int) {
 		}
 	default:
 		sum, n := 0, 0
-		for _, p := range top {
-			sum += int(p)
+		for i := 0; i+8 <= len(top); i += 8 {
+			sum += sum8(top[i:])
 		}
-		for _, p := range left {
-			sum += int(p)
+		for i := 0; i+8 <= len(left); i += 8 {
+			sum += sum8(left[i:])
 		}
 		if n = len(top) + len(left); n == 0 {
 			fill(dst, 128, size)
 			return
 		}
-		fill(dst, byte((sum+n/2)/n), size)
+		shift := bits.TrailingZeros(uint(n)) // n is a power of two
+		fill(dst, byte((sum+n/2)>>(shift&63)), size)
 	}
 }

@@ -414,6 +414,15 @@ func TestLoopFiltersMatch(t *testing.T) {
 		if !bytes.Equal(p, q) {
 			t.Fatalf("columns differ for %+v", e)
 		}
+		e.Outer = false
+		for i := 0; i < 12; i += 4 {
+			filterScalar(p[i:], 1, stride, e)
+			filterScalar(p[i+8*stride:], 1, stride, e)
+		}
+		filterInnerColumnsSIMD(q, stride, e)
+		if !bytes.Equal(p, q) {
+			t.Fatalf("inner columns differ for %+v", e)
+		}
 	}
 }
 

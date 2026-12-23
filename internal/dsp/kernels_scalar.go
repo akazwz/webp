@@ -24,6 +24,8 @@ func sse2SIMD(a, b []byte, out *[2]int32)                       { panic("dsp: no
 func filterRowSIMD(p []byte, stride int, e Edge)          { panic("dsp: no SIMD") }
 func filterRowsSIMD(a, b []byte, stride int, e Edge)      { panic("dsp: no SIMD") }
 func filterColumnsSIMD(a, b []byte, stride int, e Edge)   { panic("dsp: no SIMD") }
+func fill16SIMD(d *[15*Stride + 16]byte, v byte)          { panic("dsp: no SIMD") }
+func filterInnerColumnsSIMD(p []byte, stride int, e Edge) { panic("dsp: no SIMD") }
 func bins4SIMD(c *[4]Block)                               { panic("dsp: no SIMD") }
 func inverseDCTSIMD(p []byte, in *Block)                  { panic("dsp: no SIMD") }
 func inverseDCTFastSIMD(p []byte, in *Block)              { panic("dsp: no SIMD") }

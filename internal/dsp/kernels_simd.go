@@ -38,7 +38,7 @@ func hi64(a, b i16x8) i16x8 {
 }
 
 func forwardDCT4SIMD(src, pred []byte, out *[4]Block) {
-	src, pred = src[:groupLen], pred[:groupLen]
+	src, pred = src[:groupLen:groupLen], pred[:groupLen:groupLen]
 	d0, e0 := widen(load16(src[0*Stride:]))
 	d1, e1 := widen(load16(src[1*Stride:]))
 	d2, e2 := widen(load16(src[2*Stride:]))
@@ -92,7 +92,7 @@ func forwardDCT4SIMD(src, pred []byte, out *[4]Block) {
 }
 
 func forwardDCT2SIMD(src, pred []byte, out *[2]Block) {
-	src, pred = src[:3*Stride+8], pred[:3*Stride+8]
+	src, pred = src[:3*Stride+8:3*Stride+8], pred[:3*Stride+8:3*Stride+8]
 	d0 := load8Widen(src[0*Stride:]).Sub(load8Widen(pred[0*Stride:]))
 	d1 := load8Widen(src[1*Stride:]).Sub(load8Widen(pred[1*Stride:]))
 	d2 := load8Widen(src[2*Stride:]).Sub(load8Widen(pred[2*Stride:]))
@@ -235,7 +235,7 @@ func inverseDCT4SIMD(pred []byte, in *[4]Block, dst []byte) {
 }
 
 func inverseDCT4FastSIMD(pred []byte, in *[4]Block, dst []byte) {
-	pred, dst = pred[:groupLen], dst[:groupLen]
+	pred, dst = pred[:groupLen:groupLen], dst[:groupLen:groupLen]
 	var a0, a1, a2, a3, r0, r1, r2, r3 i16x8
 	for h := 0; h < 4; h += 2 {
 		a0, a1, a2, a3 = r0, r1, r2, r3
@@ -284,7 +284,7 @@ func inverseDCT2SIMD(pred []byte, in *[2]Block, dst []byte) {
 		inverseDCT2Scalar(pred, in, dst)
 		return
 	}
-	pred, dst = pred[:3*Stride+8], dst[:3*Stride+8]
+	pred, dst = pred[:3*Stride+8:3*Stride+8], dst[:3*Stride+8:3*Stride+8]
 	i0, i1, i2, i3 := lo64(a01, b01), hi64(a01, b01), lo64(a23, b23), hi64(a23, b23)
 	a, b := i0.Add(i2), i0.Sub(i2)
 	c, d := rotate(i1, i3)
@@ -301,7 +301,7 @@ func inverseDCT2SIMD(pred []byte, in *[2]Block, dst []byte) {
 }
 
 func addDC4SIMD(pred []byte, dc *[4]int16, dst []byte) {
-	pred, dst = pred[:groupLen], dst[:groupLen]
+	pred, dst = pred[:groupLen:groupLen], dst[:groupLen:groupLen]
 	d0 := archsimd.BroadcastInt16x8(int16((int32(dc[0]) + 4) >> 3))
 	d1 := archsimd.BroadcastInt16x8(int16((int32(dc[1]) + 4) >> 3))
 	d2 := archsimd.BroadcastInt16x8(int16((int32(dc[2]) + 4) >> 3))
@@ -446,14 +446,14 @@ func quantizeSIMD(in, out *Block, m *Matrix) uint16 {
 }
 
 func texture2SIMD(p []byte, out *[2]int32) {
-	p = p[:3*Stride+8]
+	p = p[: 3*Stride+8 : 3*Stride+8]
 	s := texturePair(load8Widen(p[0*Stride:]), load8Widen(p[1*Stride:]), load8Widen(p[2*Stride:]), load8Widen(p[3*Stride:]))
 	q := s.ConcatAddPairs(s)
 	out[0], out[1] = q.Elem(0), q.Elem(1)
 }
 
 func texture4SIMD(p []byte, out *[4]int32) {
-	p = p[:groupLen]
+	p = p[:groupLen:groupLen]
 	a0, b0 := widen(load16(p[0*Stride:]))
 	a1, b1 := widen(load16(p[1*Stride:]))
 	a2, b2 := widen(load16(p[2*Stride:]))
@@ -462,7 +462,7 @@ func texture4SIMD(p []byte, out *[4]int32) {
 }
 
 func texture4ACSIMD(p []byte, out *[4]int32) int32 {
-	p = p[:groupLen]
+	p = p[:groupLen:groupLen]
 	a0, b0 := widen(load16(p[0*Stride:]))
 	a1, b1 := widen(load16(p[1*Stride:]))
 	a2, b2 := widen(load16(p[2*Stride:]))
@@ -513,14 +513,34 @@ func texturePair(r0, r1, r2, r3 i16x8) i32x4 {
 }
 
 func sse2SIMD(a, b []byte, out *[2]int32) {
-	a, b = a[:3*Stride+8], b[:3*Stride+8]
-	p01, q01 := load8x2(a[0*Stride:], a[1*Stride:]), load8x2(b[0*Stride:], b[1*Stride:])
-	p23, q23 := load8x2(a[2*Stride:], a[3*Stride:]), load8x2(b[2*Stride:], b[3*Stride:])
+	a, b = a[:3*Stride+8:3*Stride+8], b[:3*Stride+8:3*Stride+8]
+	p01, q01 := load8x2(a[0*Stride:], a[1*Stride:], 0), load8x2(b[0*Stride:], b[1*Stride:], 0)
+	p23, q23 := load8x2(a[2*Stride:], a[3*Stride:], 0), load8x2(b[2*Stride:], b[3*Stride:], 0)
 	d0, d1 := widen(p01.Max(q01).Sub(p01.Min(q01)))
 	d2, d3 := widen(p23.Max(q23).Sub(p23.Min(q23)))
 	s := d0.DotProductPairs(d0).Add(d1.DotProductPairs(d1)).Add(d2.DotProductPairs(d2)).Add(d3.DotProductPairs(d3))
 	q := s.ConcatAddPairs(s)
 	out[0], out[1] = q.Elem(0), q.Elem(1)
+}
+
+func fill16SIMD(d *[15*Stride + 16]byte, v byte) {
+	w := archsimd.BroadcastUint8x16(v)
+	w.StoreArray((*[16]byte)(d[0*Stride:]))
+	w.StoreArray((*[16]byte)(d[1*Stride:]))
+	w.StoreArray((*[16]byte)(d[2*Stride:]))
+	w.StoreArray((*[16]byte)(d[3*Stride:]))
+	w.StoreArray((*[16]byte)(d[4*Stride:]))
+	w.StoreArray((*[16]byte)(d[5*Stride:]))
+	w.StoreArray((*[16]byte)(d[6*Stride:]))
+	w.StoreArray((*[16]byte)(d[7*Stride:]))
+	w.StoreArray((*[16]byte)(d[8*Stride:]))
+	w.StoreArray((*[16]byte)(d[9*Stride:]))
+	w.StoreArray((*[16]byte)(d[10*Stride:]))
+	w.StoreArray((*[16]byte)(d[11*Stride:]))
+	w.StoreArray((*[16]byte)(d[12*Stride:]))
+	w.StoreArray((*[16]byte)(d[13*Stride:]))
+	w.StoreArray((*[16]byte)(d[14*Stride:]))
+	w.StoreArray((*[16]byte)(d[15*Stride:]))
 }
 
 // expandSIMD converts whole vectors and returns the number of samples done. The

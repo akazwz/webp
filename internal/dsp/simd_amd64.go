@@ -136,7 +136,7 @@ func nonZeroMask256SIMD(counts *[256]uint32, mask *[4]uint64) {
 // 256-bit AVX2 kernels for amd64.
 
 func sse4SIMD(a, b []byte, out *[4]int32) {
-	a, b = a[:groupLen], b[:groupLen]
+	a, b = a[:groupLen:groupLen], b[:groupLen:groupLen]
 	var zero archsimd.Uint8x32
 	var sum archsimd.Int32x8
 	for y := 0; y < 4; y++ {
@@ -203,14 +203,14 @@ func addGreenSIMD(pix []uint32) int {
 	green32 := archsimd.LoadUint8x32Array(&shuffles256.green).BitsToInt8()
 	i := 0
 	for ; i+8 <= len(pix); i += 8 {
-		q := (*[8]uint32)(pix[i:])
+		q := (*[8]uint32)(pix[i : i+8 : i+8])
 		v := archsimd.LoadUint32x8Array(q).ReshapeToUint8s()
 		v.Add(v.LookupModOrZeroGrouped(green32)).ReshapeToUint32s().StoreArray(q)
 	}
 	if i+4 <= len(pix) {
 		green := archsimd.LoadUint8x16Array(&shuffles.green)
-		v := loadPixels(pix[i:])
-		v.Add(lookup(v, green)).ReshapeToUint32s().StoreArray((*[4]uint32)(pix[i:]))
+		v := loadPixels(pix, i)
+		storePixels(pix, i, v.Add(lookup(v, green)))
 		i += 4
 	}
 	return i
@@ -220,14 +220,14 @@ func subtractGreenSIMD(pix []uint32) int {
 	green32 := archsimd.LoadUint8x32Array(&shuffles256.green).BitsToInt8()
 	i := 0
 	for ; i+8 <= len(pix); i += 8 {
-		q := (*[8]uint32)(pix[i:])
+		q := (*[8]uint32)(pix[i : i+8 : i+8])
 		v := archsimd.LoadUint32x8Array(q).ReshapeToUint8s()
 		v.Sub(v.LookupModOrZeroGrouped(green32)).ReshapeToUint32s().StoreArray(q)
 	}
 	if i+4 <= len(pix) {
 		green := archsimd.LoadUint8x16Array(&shuffles.green)
-		v := loadPixels(pix[i:])
-		v.Sub(lookup(v, green)).ReshapeToUint32s().StoreArray((*[4]uint32)(pix[i:]))
+		v := loadPixels(pix, i)
+		storePixels(pix, i, v.Sub(lookup(v, green)))
 		i += 4
 	}
 	return i
@@ -237,12 +237,12 @@ func storeRGBASIMD(dst []byte, pix []uint32) int {
 	idx32 := archsimd.LoadUint8x32Array(&shuffles256.swapRedBlue).BitsToInt8()
 	i := 0
 	for ; i+8 <= len(pix); i += 8 {
-		v := archsimd.LoadUint32x8Array((*[8]uint32)(pix[i:])).ReshapeToUint8s()
+		v := archsimd.LoadUint32x8Array((*[8]uint32)(pix[i : i+8 : i+8])).ReshapeToUint8s()
 		v.LookupModOrZeroGrouped(idx32).StoreArray((*[32]byte)(dst[4*i:]))
 	}
 	if i+4 <= len(pix) {
 		idx := archsimd.LoadUint8x16Array(&swapRedBlue)
-		lookup(loadPixels(pix[i:]), idx).StoreArray((*[16]byte)(dst[4*i:]))
+		lookup(loadPixels(pix, i), idx).StoreArray((*[16]byte)(dst[4*i:]))
 		i += 4
 	}
 	return i
@@ -255,14 +255,14 @@ func loadRGBASIMD(dst []uint32, src []byte) (int, bool) {
 	for ; i+8 <= len(dst); i += 8 {
 		v := archsimd.LoadUint8x32Array((*[32]byte)(src[4*i:]))
 		alpha32 = alpha32.And(v)
-		v.LookupModOrZeroGrouped(idx32).ReshapeToUint32s().StoreArray((*[8]uint32)(dst[i:]))
+		v.LookupModOrZeroGrouped(idx32).ReshapeToUint32s().StoreArray((*[8]uint32)(dst[i : i+8 : i+8]))
 	}
 	alpha16 := alpha32.Lo().And(alpha32.Hi())
 	if i+4 <= len(dst) {
 		idx := archsimd.LoadUint8x16Array(&swapRedBlue)
 		v := load16(src[4*i:])
 		alpha16 = alpha16.And(v)
-		lookup(v, idx).ReshapeToUint32s().StoreArray((*[4]uint32)(dst[i:]))
+		storePixels(dst, i, lookup(v, idx))
 		i += 4
 	}
 	opaque := alpha16.Or(archsimd.BroadcastUint32x4(0x00ffffff).ReshapeToUint8s()).Equal(archsimd.BroadcastUint8x16(0xff)).Not().None()

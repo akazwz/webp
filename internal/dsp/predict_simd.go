@@ -132,7 +132,7 @@ func predict4SIMD(dst []byte, border *[16]byte, mode int) {
 
 // store4x4 stores the four rows of a block.
 func store4x4(dst []byte, v u8x16) {
-	dst = dst[:3*Stride+4]
+	dst = dst[: 3*Stride+4 : 3*Stride+4]
 	w := v.ReshapeToUint32s()
 	binary.LittleEndian.PutUint32(dst[0*Stride:], w.Elem(0))
 	binary.LittleEndian.PutUint32(dst[1*Stride:], w.Elem(1))
@@ -141,7 +141,7 @@ func store4x4(dst []byte, v u8x16) {
 }
 
 func load4x4(p []byte) u8x16 {
-	p = p[:3*Stride+4]
+	p = p[: 3*Stride+4 : 3*Stride+4]
 	var w archsimd.Uint32x4
 	return w.SetElem(0, binary.LittleEndian.Uint32(p[0*Stride:])).
 		SetElem(1, binary.LittleEndian.Uint32(p[1*Stride:])).
@@ -174,7 +174,7 @@ func predictDiag4SIMD(dst []byte, border *[16]byte) {
 
 // storeBlocks stores four blocks side by side.
 func storeBlocks(dst []byte, b0, b1, b2, b3 u8x16) {
-	dst = dst[:groupLen]
+	dst = dst[:groupLen:groupLen]
 	w0, w1, w2, w3 := b0.ReshapeToUint32s(), b1.ReshapeToUint32s(), b2.ReshapeToUint32s(), b3.ReshapeToUint32s()
 	a, b := w0.InterleaveLo(w1).ReshapeToUint64s(), w2.InterleaveLo(w3).ReshapeToUint64s()
 	c, d := w0.InterleaveHi(w1).ReshapeToUint64s(), w2.InterleaveHi(w3).ReshapeToUint64s()

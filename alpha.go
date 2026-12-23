@@ -187,8 +187,9 @@ func decodeAlpha(data []byte, width, height int) ([]byte, error) {
 	case 1:
 		rest := alpha
 		err := vp8l.DecodeRaw(data, width, height, func(rows []uint32) {
+			dst := rest[:len(rows)]
 			for i, p := range rows {
-				rest[i] = byte(p >> 8)
+				dst[i] = byte(p >> 8)
 			}
 			rest = rest[len(rows):]
 		})

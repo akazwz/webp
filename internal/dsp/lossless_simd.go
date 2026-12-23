@@ -4,8 +4,12 @@ package dsp
 
 import "simd/archsimd"
 
-func loadPixels(p []uint32) u8x16 {
-	return archsimd.LoadUint32x4Array((*[4]uint32)(p)).ReshapeToUint8s()
+func loadPixels(p []uint32, i int) u8x16 {
+	return archsimd.LoadUint32x4Array((*[4]uint32)(p[i : i+4 : i+4])).ReshapeToUint8s()
+}
+
+func storePixels(p []uint32, i int, v u8x16) {
+	v.ReshapeToUint32s().StoreArray((*[4]uint32)(p[i : i+4 : i+4]))
 }
 
 // averageDown is the average rounded down, given a vector of ones.
@@ -32,75 +36,75 @@ func pixelResidualsSIMD(out, cur, left, top, topLeft, topRight []uint32, mode in
 	case 0:
 		p := archsimd.BroadcastUint32x4(0xff000000).ReshapeToUint8s()
 		for i := 0; i+4 <= n; i += 4 {
-			loadPixels(cur[i:]).Sub(p).ReshapeToUint32s().StoreArray((*[4]uint32)(out[i:]))
+			storePixels(out, i, loadPixels(cur, i).Sub(p))
 		}
 	case 1:
 		for i := 0; i+4 <= n; i += 4 {
-			loadPixels(cur[i:]).Sub(loadPixels(left[i:])).ReshapeToUint32s().StoreArray((*[4]uint32)(out[i:]))
+			storePixels(out, i, loadPixels(cur, i).Sub(loadPixels(left, i)))
 		}
 	case 2:
 		for i := 0; i+4 <= n; i += 4 {
-			loadPixels(cur[i:]).Sub(loadPixels(top[i:])).ReshapeToUint32s().StoreArray((*[4]uint32)(out[i:]))
+			storePixels(out, i, loadPixels(cur, i).Sub(loadPixels(top, i)))
 		}
 	case 3:
 		for i := 0; i+4 <= n; i += 4 {
-			loadPixels(cur[i:]).Sub(loadPixels(topRight[i:])).ReshapeToUint32s().StoreArray((*[4]uint32)(out[i:]))
+			storePixels(out, i, loadPixels(cur, i).Sub(loadPixels(topRight, i)))
 		}
 	case 4:
 		for i := 0; i+4 <= n; i += 4 {
-			loadPixels(cur[i:]).Sub(loadPixels(topLeft[i:])).ReshapeToUint32s().StoreArray((*[4]uint32)(out[i:]))
+			storePixels(out, i, loadPixels(cur, i).Sub(loadPixels(topLeft, i)))
 		}
 	case 5:
 		for i := 0; i+4 <= n; i += 4 {
-			p := averageDown(averageDown(loadPixels(left[i:]), loadPixels(topRight[i:]), one), loadPixels(top[i:]), one)
-			loadPixels(cur[i:]).Sub(p).ReshapeToUint32s().StoreArray((*[4]uint32)(out[i:]))
+			p := averageDown(averageDown(loadPixels(left, i), loadPixels(topRight, i), one), loadPixels(top, i), one)
+			storePixels(out, i, loadPixels(cur, i).Sub(p))
 		}
 	case 6:
 		for i := 0; i+4 <= n; i += 4 {
-			p := averageDown(loadPixels(left[i:]), loadPixels(topLeft[i:]), one)
-			loadPixels(cur[i:]).Sub(p).ReshapeToUint32s().StoreArray((*[4]uint32)(out[i:]))
+			p := averageDown(loadPixels(left, i), loadPixels(topLeft, i), one)
+			storePixels(out, i, loadPixels(cur, i).Sub(p))
 		}
 	case 7:
 		for i := 0; i+4 <= n; i += 4 {
-			p := averageDown(loadPixels(left[i:]), loadPixels(top[i:]), one)
-			loadPixels(cur[i:]).Sub(p).ReshapeToUint32s().StoreArray((*[4]uint32)(out[i:]))
+			p := averageDown(loadPixels(left, i), loadPixels(top, i), one)
+			storePixels(out, i, loadPixels(cur, i).Sub(p))
 		}
 	case 8:
 		for i := 0; i+4 <= n; i += 4 {
-			p := averageDown(loadPixels(topLeft[i:]), loadPixels(top[i:]), one)
-			loadPixels(cur[i:]).Sub(p).ReshapeToUint32s().StoreArray((*[4]uint32)(out[i:]))
+			p := averageDown(loadPixels(topLeft, i), loadPixels(top, i), one)
+			storePixels(out, i, loadPixels(cur, i).Sub(p))
 		}
 	case 9:
 		for i := 0; i+4 <= n; i += 4 {
-			p := averageDown(loadPixels(top[i:]), loadPixels(topRight[i:]), one)
-			loadPixels(cur[i:]).Sub(p).ReshapeToUint32s().StoreArray((*[4]uint32)(out[i:]))
+			p := averageDown(loadPixels(top, i), loadPixels(topRight, i), one)
+			storePixels(out, i, loadPixels(cur, i).Sub(p))
 		}
 	case 10:
 		for i := 0; i+4 <= n; i += 4 {
-			p := averageDown(averageDown(loadPixels(left[i:]), loadPixels(topLeft[i:]), one), averageDown(loadPixels(top[i:]), loadPixels(topRight[i:]), one), one)
-			loadPixels(cur[i:]).Sub(p).ReshapeToUint32s().StoreArray((*[4]uint32)(out[i:]))
+			p := averageDown(averageDown(loadPixels(left, i), loadPixels(topLeft, i), one), averageDown(loadPixels(top, i), loadPixels(topRight, i), one), one)
+			storePixels(out, i, loadPixels(cur, i).Sub(p))
 		}
 	case 11:
 		for i := 0; i+4 <= n; i += 4 {
-			l, t, tl := loadPixels(left[i:]), loadPixels(top[i:]), loadPixels(topLeft[i:])
+			l, t, tl := loadPixels(left, i), loadPixels(top, i), loadPixels(topLeft, i)
 			closerLeft := sumPixels(absDiff16(l, tl)).Greater(sumPixels(absDiff16(t, tl)))
 			p := l.ReshapeToUint32s().IfElse(closerLeft, t.ReshapeToUint32s()).ReshapeToUint8s()
-			loadPixels(cur[i:]).Sub(p).ReshapeToUint32s().StoreArray((*[4]uint32)(out[i:]))
+			storePixels(out, i, loadPixels(cur, i).Sub(p))
 		}
 	case 12:
 		for i := 0; i+4 <= n; i += 4 {
-			l0, l1 := widen(loadPixels(left[i:]))
-			t0, t1 := widen(loadPixels(top[i:]))
-			c0, c1 := widen(loadPixels(topLeft[i:]))
+			l0, l1 := widen(loadPixels(left, i))
+			t0, t1 := widen(loadPixels(top, i))
+			c0, c1 := widen(loadPixels(topLeft, i))
 			p := joinHalves(l0.Add(t0).Sub(c0).SaturateToUint8(), l1.Add(t1).Sub(c1).SaturateToUint8())
-			loadPixels(cur[i:]).Sub(p).ReshapeToUint32s().StoreArray((*[4]uint32)(out[i:]))
+			storePixels(out, i, loadPixels(cur, i).Sub(p))
 		}
 	case 13:
 		for i := 0; i+4 <= n; i += 4 {
-			a0, a1 := widen(averageDown(loadPixels(left[i:]), loadPixels(top[i:]), one))
-			c0, c1 := widen(loadPixels(topLeft[i:]))
+			a0, a1 := widen(averageDown(loadPixels(left, i), loadPixels(top, i), one))
+			c0, c1 := widen(loadPixels(topLeft, i))
 			p := joinHalves(a0.Add(halve(a0.Sub(c0))).SaturateToUint8(), a1.Add(halve(a1.Sub(c1))).SaturateToUint8())
-			loadPixels(cur[i:]).Sub(p).ReshapeToUint32s().StoreArray((*[4]uint32)(out[i:]))
+			storePixels(out, i, loadPixels(cur, i).Sub(p))
 		}
 	}
 	return n
@@ -122,75 +126,75 @@ func pixelResidualsL1SIMD(cur, left, top, topLeft, topRight []uint32, mode int) 
 	case 0:
 		p := archsimd.BroadcastUint32x4(0xff000000).ReshapeToUint8s()
 		for i := 0; i+4 <= n; i += 4 {
-			addRes(loadPixels(cur[i:]).Sub(p))
+			addRes(loadPixels(cur, i).Sub(p))
 		}
 	case 1:
 		for i := 0; i+4 <= n; i += 4 {
-			addRes(loadPixels(cur[i:]).Sub(loadPixels(left[i:])))
+			addRes(loadPixels(cur, i).Sub(loadPixels(left, i)))
 		}
 	case 2:
 		for i := 0; i+4 <= n; i += 4 {
-			addRes(loadPixels(cur[i:]).Sub(loadPixels(top[i:])))
+			addRes(loadPixels(cur, i).Sub(loadPixels(top, i)))
 		}
 	case 3:
 		for i := 0; i+4 <= n; i += 4 {
-			addRes(loadPixels(cur[i:]).Sub(loadPixels(topRight[i:])))
+			addRes(loadPixels(cur, i).Sub(loadPixels(topRight, i)))
 		}
 	case 4:
 		for i := 0; i+4 <= n; i += 4 {
-			addRes(loadPixels(cur[i:]).Sub(loadPixels(topLeft[i:])))
+			addRes(loadPixels(cur, i).Sub(loadPixels(topLeft, i)))
 		}
 	case 5:
 		for i := 0; i+4 <= n; i += 4 {
-			p := averageDown(averageDown(loadPixels(left[i:]), loadPixels(topRight[i:]), one), loadPixels(top[i:]), one)
-			addRes(loadPixels(cur[i:]).Sub(p))
+			p := averageDown(averageDown(loadPixels(left, i), loadPixels(topRight, i), one), loadPixels(top, i), one)
+			addRes(loadPixels(cur, i).Sub(p))
 		}
 	case 6:
 		for i := 0; i+4 <= n; i += 4 {
-			p := averageDown(loadPixels(left[i:]), loadPixels(topLeft[i:]), one)
-			addRes(loadPixels(cur[i:]).Sub(p))
+			p := averageDown(loadPixels(left, i), loadPixels(topLeft, i), one)
+			addRes(loadPixels(cur, i).Sub(p))
 		}
 	case 7:
 		for i := 0; i+4 <= n; i += 4 {
-			p := averageDown(loadPixels(left[i:]), loadPixels(top[i:]), one)
-			addRes(loadPixels(cur[i:]).Sub(p))
+			p := averageDown(loadPixels(left, i), loadPixels(top, i), one)
+			addRes(loadPixels(cur, i).Sub(p))
 		}
 	case 8:
 		for i := 0; i+4 <= n; i += 4 {
-			p := averageDown(loadPixels(topLeft[i:]), loadPixels(top[i:]), one)
-			addRes(loadPixels(cur[i:]).Sub(p))
+			p := averageDown(loadPixels(topLeft, i), loadPixels(top, i), one)
+			addRes(loadPixels(cur, i).Sub(p))
 		}
 	case 9:
 		for i := 0; i+4 <= n; i += 4 {
-			p := averageDown(loadPixels(top[i:]), loadPixels(topRight[i:]), one)
-			addRes(loadPixels(cur[i:]).Sub(p))
+			p := averageDown(loadPixels(top, i), loadPixels(topRight, i), one)
+			addRes(loadPixels(cur, i).Sub(p))
 		}
 	case 10:
 		for i := 0; i+4 <= n; i += 4 {
-			p := averageDown(averageDown(loadPixels(left[i:]), loadPixels(topLeft[i:]), one), averageDown(loadPixels(top[i:]), loadPixels(topRight[i:]), one), one)
-			addRes(loadPixels(cur[i:]).Sub(p))
+			p := averageDown(averageDown(loadPixels(left, i), loadPixels(topLeft, i), one), averageDown(loadPixels(top, i), loadPixels(topRight, i), one), one)
+			addRes(loadPixels(cur, i).Sub(p))
 		}
 	case 11:
 		for i := 0; i+4 <= n; i += 4 {
-			l, t, tl := loadPixels(left[i:]), loadPixels(top[i:]), loadPixels(topLeft[i:])
+			l, t, tl := loadPixels(left, i), loadPixels(top, i), loadPixels(topLeft, i)
 			closerLeft := sumPixels(absDiff16(l, tl)).Greater(sumPixels(absDiff16(t, tl)))
 			p := l.ReshapeToUint32s().IfElse(closerLeft, t.ReshapeToUint32s()).ReshapeToUint8s()
-			addRes(loadPixels(cur[i:]).Sub(p))
+			addRes(loadPixels(cur, i).Sub(p))
 		}
 	case 12:
 		for i := 0; i+4 <= n; i += 4 {
-			l0, l1 := widen(loadPixels(left[i:]))
-			t0, t1 := widen(loadPixels(top[i:]))
-			c0, c1 := widen(loadPixels(topLeft[i:]))
+			l0, l1 := widen(loadPixels(left, i))
+			t0, t1 := widen(loadPixels(top, i))
+			c0, c1 := widen(loadPixels(topLeft, i))
 			p := joinHalves(l0.Add(t0).Sub(c0).SaturateToUint8(), l1.Add(t1).Sub(c1).SaturateToUint8())
-			addRes(loadPixels(cur[i:]).Sub(p))
+			addRes(loadPixels(cur, i).Sub(p))
 		}
 	case 13:
 		for i := 0; i+4 <= n; i += 4 {
-			a0, a1 := widen(averageDown(loadPixels(left[i:]), loadPixels(top[i:]), one))
-			c0, c1 := widen(loadPixels(topLeft[i:]))
+			a0, a1 := widen(averageDown(loadPixels(left, i), loadPixels(top, i), one))
+			c0, c1 := widen(loadPixels(topLeft, i))
 			p := joinHalves(a0.Add(halve(a0.Sub(c0))).SaturateToUint8(), a1.Add(halve(a1.Sub(c1))).SaturateToUint8())
-			addRes(loadPixels(cur[i:]).Sub(p))
+			addRes(loadPixels(cur, i).Sub(p))
 		}
 	}
 	return n, uint32(acc.ReduceSum())
@@ -209,25 +213,25 @@ func addPredictionSIMD(pix, top, topLeft, topRight []uint32, mode int) int {
 	switch mode {
 	case 2:
 		for i := 0; i+4 <= n; i += 4 {
-			loadPixels(pix[i:]).Add(loadPixels(top[i:])).ReshapeToUint32s().StoreArray((*[4]uint32)(pix[i:]))
+			storePixels(pix, i, loadPixels(pix, i).Add(loadPixels(top, i)))
 		}
 	case 3:
 		for i := 0; i+4 <= n; i += 4 {
-			loadPixels(pix[i:]).Add(loadPixels(topRight[i:])).ReshapeToUint32s().StoreArray((*[4]uint32)(pix[i:]))
+			storePixels(pix, i, loadPixels(pix, i).Add(loadPixels(topRight, i)))
 		}
 	case 4:
 		for i := 0; i+4 <= n; i += 4 {
-			loadPixels(pix[i:]).Add(loadPixels(topLeft[i:])).ReshapeToUint32s().StoreArray((*[4]uint32)(pix[i:]))
+			storePixels(pix, i, loadPixels(pix, i).Add(loadPixels(topLeft, i)))
 		}
 	case 8:
 		for i := 0; i+4 <= n; i += 4 {
-			p := averageDown(loadPixels(topLeft[i:]), loadPixels(top[i:]), one)
-			loadPixels(pix[i:]).Add(p).ReshapeToUint32s().StoreArray((*[4]uint32)(pix[i:]))
+			p := averageDown(loadPixels(topLeft, i), loadPixels(top, i), one)
+			storePixels(pix, i, loadPixels(pix, i).Add(p))
 		}
 	case 9:
 		for i := 0; i+4 <= n; i += 4 {
-			p := averageDown(loadPixels(top[i:]), loadPixels(topRight[i:]), one)
-			loadPixels(pix[i:]).Add(p).ReshapeToUint32s().StoreArray((*[4]uint32)(pix[i:]))
+			p := averageDown(loadPixels(top, i), loadPixels(topRight, i), one)
+			storePixels(pix, i, loadPixels(pix, i).Add(p))
 		}
 	}
 	return n
@@ -254,10 +258,10 @@ func addFromLeftSIMD(pix []uint32, left uint32, top, topLeft []uint32, mode int)
 		last, second := archsimd.LoadUint8x16Array(&shuffles.last), archsimd.LoadUint8x16Array(&shuffles.second)
 		l := archsimd.BroadcastUint32x4(left).ReshapeToUint8s()
 		for i := 0; i+4 <= n; i += 4 {
-			v := loadPixels(pix[i:])
+			v := loadPixels(pix, i)
 			v = v.Add(v.ReshapeToUint64s().ShiftAllLeft(32).ReshapeToUint8s())
 			v = v.Add(lookup(v, second)).Add(l)
-			v.ReshapeToUint32s().StoreArray((*[4]uint32)(pix[i:]))
+			storePixels(pix, i, v)
 			l = lookup(v, last)
 		}
 	case 11:
@@ -266,7 +270,7 @@ func addFromLeftSIMD(pix []uint32, left uint32, top, topLeft []uint32, mode int)
 		var zero archsimd.Uint32x4
 		first := zero.SetElem(0, left).ReshapeToUint8s()
 		for i := 0; i+4 <= n; i += 4 {
-			v, t, tl := loadPixels(pix[i:]), loadPixels(top[i:]), loadPixels(topLeft[i:])
+			v, t, tl := loadPixels(pix, i), loadPixels(top, i), loadPixels(topLeft, i)
 			toTop := sumPixels(absDiff16(t, tl))
 			vt, vl := v.Add(t), v
 			l := first
@@ -277,7 +281,7 @@ func addFromLeftSIMD(pix []uint32, left uint32, top, topLeft []uint32, mode int)
 			}
 			closerLeft := sumPixels(absDiff16(l, tl)).Greater(toTop)
 			out := vl.Add(l).ReshapeToUint32s().IfElse(closerLeft, vt.ReshapeToUint32s()).ReshapeToUint8s()
-			out.ReshapeToUint32s().StoreArray((*[4]uint32)(pix[i:]))
+			storePixels(pix, i, out)
 			first = lookup(out, ffl)
 		}
 	case 12:
@@ -286,9 +290,9 @@ func addFromLeftSIMD(pix []uint32, left uint32, top, topLeft []uint32, mode int)
 		var zero archsimd.Uint32x4
 		first := zero.SetElem(0, left).ReshapeToUint8s()
 		for i := 0; i+4 <= n; i += 4 {
-			v := loadPixels(pix[i:])
-			t0, t1 := widen(loadPixels(top[i:]))
-			c0, c1 := widen(loadPixels(topLeft[i:]))
+			v := loadPixels(pix, i)
+			t0, t1 := widen(loadPixels(top, i))
+			c0, c1 := widen(loadPixels(topLeft, i))
 			d0, d1 := t0.Sub(c0), t1.Sub(c1)
 			l := first
 			for range 3 {
@@ -298,7 +302,7 @@ func addFromLeftSIMD(pix []uint32, left uint32, top, topLeft []uint32, mode int)
 			}
 			l0, l1 := widen(l)
 			out := v.Add(joinHalves(l0.Add(d0).SaturateToUint8(), l1.Add(d1).SaturateToUint8()))
-			out.ReshapeToUint32s().StoreArray((*[4]uint32)(pix[i:]))
+			storePixels(pix, i, out)
 			first = lookup(out, ffl)
 		}
 	case 13:
@@ -308,8 +312,8 @@ func addFromLeftSIMD(pix []uint32, left uint32, top, topLeft []uint32, mode int)
 		var zero archsimd.Uint32x4
 		first := zero.SetElem(0, left).ReshapeToUint8s()
 		for i := 0; i+4 <= n; i += 4 {
-			v, t := loadPixels(pix[i:]), loadPixels(top[i:])
-			c0, c1 := widen(loadPixels(topLeft[i:]))
+			v, t := loadPixels(pix, i), loadPixels(top, i)
+			c0, c1 := widen(loadPixels(topLeft, i))
 			l := first
 			for range 3 {
 				a0, a1 := widen(averageDown(l, t, one))
@@ -318,7 +322,7 @@ func addFromLeftSIMD(pix []uint32, left uint32, top, topLeft []uint32, mode int)
 			}
 			a0, a1 := widen(averageDown(l, t, one))
 			out := v.Add(joinHalves(a0.Add(halve(a0.Sub(c0))).SaturateToUint8(), a1.Add(halve(a1.Sub(c1))).SaturateToUint8()))
-			out.ReshapeToUint32s().StoreArray((*[4]uint32)(pix[i:]))
+			storePixels(pix, i, out)
 			first = lookup(out, ffl)
 		}
 	}
@@ -338,7 +342,7 @@ func addScaledSIMD(pix []uint32, greenToRed, greenToBlue, redToBlue int8) int {
 	}
 	n := len(pix) &^ 3
 	for i := 0; i+4 <= n; i += 4 {
-		q := (*[4]uint32)(pix[i:])
+		q := (*[4]uint32)(pix[i : i+4 : i+4])
 		v := archsimd.LoadUint32x4Array(q)
 		green := v.And(high)
 		w := v.ReshapeToUint8s().Add(predict(green.Or(green.ShiftAllLeft(16)), fromGreen))
@@ -355,7 +359,7 @@ func crossColorStatsSIMD(pix []uint32, width, x0, y0, x1, y1 int) (sGG, sRG, sBG
 	for y := y0; y < y1; y++ {
 		row := pix[y*width+x0 : y*width+x1]
 		for i := 0; i+4 <= nVec; i += 4 {
-			u := archsimd.LoadUint32x4Array((*[4]uint32)(row[i:]))
+			u := archsimd.LoadUint32x4Array((*[4]uint32)(row[i : i+4 : i+4]))
 			b := u.ShiftAllLeft(24).BitsToInt32().ShiftAllRight(24)
 			g := u.ShiftAllLeft(16).BitsToInt32().ShiftAllRight(24)
 			r := u.ShiftAllLeft(8).BitsToInt32().ShiftAllRight(24)
@@ -397,7 +401,7 @@ func subScaledTileSIMD(pix []uint32, width, x0, y0, x1, y1 int, greenToRed, gree
 	for y := y0; y < y1; y++ {
 		row := pix[y*width+x0 : y*width+x1]
 		for i := 0; i+4 <= nVec; i += 4 {
-			q := (*[4]uint32)(row[i:])
+			q := (*[4]uint32)(row[i : i+4 : i+4])
 			v := archsimd.LoadUint32x4Array(q)
 			green := v.And(high)
 			out := v.ReshapeToUint8s().Sub(predict(green.Or(green.ShiftAllLeft(16)), fromGreen))

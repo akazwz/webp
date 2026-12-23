@@ -12,68 +12,78 @@ type (
 	u64x2 = archsimd.Uint64x2
 )
 
-// load8x2 joins eight bytes of a and eight of b.
-func load8x2(a, b []byte) u8x16 {
-	var v u64x2
-	return v.SetElem(0, binary.LittleEndian.Uint64(a)).SetElem(1, binary.LittleEndian.Uint64(b)).ReshapeToUint8s()
+// The following functions access samples at offset o. Slices of constant
+// capacity spare the code that keeps empty ones from pointing past their array.
+
+func loadAt(p []byte, o int) u8x16 {
+	return archsimd.LoadUint8x16Array((*[16]byte)(p[o : o+16 : o+16]))
 }
 
-func store8x2(a, b []byte, v u8x16) {
+func storeAt(p []byte, o int, v u8x16) { v.StoreArray((*[16]byte)(p[o : o+16 : o+16])) }
+
+// load8x2 joins eight bytes of a and eight of b.
+func load8x2(a, b []byte, o int) u8x16 {
+	var v u64x2
+	return v.SetElem(0, binary.LittleEndian.Uint64(a[o:o+8:o+8])).
+		SetElem(1, binary.LittleEndian.Uint64(b[o:o+8:o+8])).ReshapeToUint8s()
+}
+
+func store8x2(a, b []byte, o int, v u8x16) {
 	w := v.ReshapeToUint64s()
-	binary.LittleEndian.PutUint64(a, w.Elem(0))
-	binary.LittleEndian.PutUint64(b, w.Elem(1))
+	binary.LittleEndian.PutUint64(a[o:o+8:o+8], w.Elem(0))
+	binary.LittleEndian.PutUint64(b[o:o+8:o+8], w.Elem(1))
 }
 
 func filterRowsSIMD(a, b []byte, stride int, e Edge) {
 	a, b = a[:7*stride+8], b[:7*stride+8]
-	p3, p2 := load8x2(a, b), load8x2(a[stride:], b[stride:])
-	p1, p0 := load8x2(a[2*stride:], b[2*stride:]), load8x2(a[3*stride:], b[3*stride:])
-	q0, q1 := load8x2(a[4*stride:], b[4*stride:]), load8x2(a[5*stride:], b[5*stride:])
-	q2, q3 := load8x2(a[6*stride:], b[6*stride:]), load8x2(a[7*stride:], b[7*stride:])
+	p3, p2 := load8x2(a, b, 0), load8x2(a, b, stride)
+	p1, p0 := load8x2(a, b, 2*stride), load8x2(a, b, 3*stride)
+	q0, q1 := load8x2(a, b, 4*stride), load8x2(a, b, 5*stride)
+	q2, q3 := load8x2(a, b, 6*stride), load8x2(a, b, 7*stride)
 	mask, steep := edgeMasks(p3, p2, p1, p0, q0, q1, q2, q3, e)
 	if mask.None() {
 		return
 	}
 	if e.Outer {
 		p2, p1, p0, q0, q1, q2 = filterOuter(p2, p1, p0, q0, q1, q2, mask, steep)
-		store8x2(a[stride:], b[stride:], p2)
-		store8x2(a[6*stride:], b[6*stride:], q2)
+		store8x2(a, b, stride, p2)
+		store8x2(a, b, 6*stride, q2)
 	} else {
 		p1, p0, q0, q1 = filterInner(p1, p0, q0, q1, mask, steep)
 	}
-	store8x2(a[2*stride:], b[2*stride:], p1)
-	store8x2(a[3*stride:], b[3*stride:], p0)
-	store8x2(a[4*stride:], b[4*stride:], q0)
-	store8x2(a[5*stride:], b[5*stride:], q1)
+	store8x2(a, b, 2*stride, p1)
+	store8x2(a, b, 3*stride, p0)
+	store8x2(a, b, 4*stride, q0)
+	store8x2(a, b, 5*stride, q1)
 }
 
 func filterRowSIMD(p []byte, stride int, e Edge) {
 	p = p[:7*stride+16]
-	p3, p2, p1, p0 := load16(p), load16(p[stride:]), load16(p[2*stride:]), load16(p[3*stride:])
-	q0, q1, q2, q3 := load16(p[4*stride:]), load16(p[5*stride:]), load16(p[6*stride:]), load16(p[7*stride:])
+	p3, p2, p1, p0 := loadAt(p, 0), loadAt(p, stride), loadAt(p, 2*stride), loadAt(p, 3*stride)
+	q0, q1, q2, q3 := loadAt(p, 4*stride), loadAt(p, 5*stride), loadAt(p, 6*stride), loadAt(p, 7*stride)
 	mask, steep := edgeMasks(p3, p2, p1, p0, q0, q1, q2, q3, e)
 	if mask.None() {
 		return
 	}
 	if e.Outer {
 		p2, p1, p0, q0, q1, q2 = filterOuter(p2, p1, p0, q0, q1, q2, mask, steep)
-		p2.StoreArray((*[16]byte)(p[stride:]))
-		q2.StoreArray((*[16]byte)(p[6*stride:]))
+		storeAt(p, stride, p2)
+		storeAt(p, 6*stride, q2)
 	} else {
 		p1, p0, q0, q1 = filterInner(p1, p0, q0, q1, mask, steep)
 	}
-	p1.StoreArray((*[16]byte)(p[2*stride:]))
-	p0.StoreArray((*[16]byte)(p[3*stride:]))
-	q0.StoreArray((*[16]byte)(p[4*stride:]))
-	q1.StoreArray((*[16]byte)(p[5*stride:]))
+	storeAt(p, 2*stride, p1)
+	storeAt(p, 3*stride, p0)
+	storeAt(p, 4*stride, q0)
+	storeAt(p, 5*stride, q1)
 }
 
 func filterColumnsSIMD(a, b []byte, stride int, e Edge) {
 	a, b = a[:7*stride+8], b[:7*stride+8]
-	r0, r1 := load8x2(a, b), load8x2(a[stride:], b[stride:])
-	r2, r3 := load8x2(a[2*stride:], b[2*stride:]), load8x2(a[3*stride:], b[3*stride:])
-	r4, r5 := load8x2(a[4*stride:], b[4*stride:]), load8x2(a[5*stride:], b[5*stride:])
-	r6, r7 := load8x2(a[6*stride:], b[6*stride:]), load8x2(a[7*stride:], b[7*stride:])
+	r0, r1 := load8x2(a, b, 0), load8x2(a, b, stride)
+	r2, r3 := load8x2(a, b, 2*stride), load8x2(a, b, 3*stride)
+	r4, r5 := load8x2(a, b, 4*stride), load8x2(a, b, 5*stride)
+	r6, r7 := load8x2(a, b, 6*stride), load8x2(a, b, 7*stride)
 	p3, p2, p1, p0, q0, q1, q2, q3 := transpose8x8x2(r0, r1, r2, r3, r4, r5, r6, r7)
 	mask, steep := edgeMasks(p3, p2, p1, p0, q0, q1, q2, q3, e)
 	if mask.None() {
@@ -85,14 +95,131 @@ func filterColumnsSIMD(a, b []byte, stride int, e Edge) {
 		p1, p0, q0, q1 = filterInner(p1, p0, q0, q1, mask, steep)
 	}
 	r0, r1, r2, r3, r4, r5, r6, r7 = transpose8x8x2(p3, p2, p1, p0, q0, q1, q2, q3)
-	store8x2(a, b, r0)
-	store8x2(a[stride:], b[stride:], r1)
-	store8x2(a[2*stride:], b[2*stride:], r2)
-	store8x2(a[3*stride:], b[3*stride:], r3)
-	store8x2(a[4*stride:], b[4*stride:], r4)
-	store8x2(a[5*stride:], b[5*stride:], r5)
-	store8x2(a[6*stride:], b[6*stride:], r6)
-	store8x2(a[7*stride:], b[7*stride:], r7)
+	store8x2(a, b, 0, r0)
+	store8x2(a, b, stride, r1)
+	store8x2(a, b, 2*stride, r2)
+	store8x2(a, b, 3*stride, r3)
+	store8x2(a, b, 4*stride, r4)
+	store8x2(a, b, 5*stride, r5)
+	store8x2(a, b, 6*stride, r6)
+	store8x2(a, b, 7*stride, r7)
+}
+
+// filterInnerColumnsSIMD transposes the block, by interleaving the rows of the
+// upper half with those of the lower half four times, and back. In between, the
+// edges are filtered like horizontal ones.
+func filterInnerColumnsSIMD(p []byte, stride int, e Edge) {
+	p = p[:15*stride+16]
+	r0 := loadAt(p, 0)
+	r1 := loadAt(p, stride)
+	r2 := loadAt(p, 2*stride)
+	r3 := loadAt(p, 3*stride)
+	r4 := loadAt(p, 4*stride)
+	r5 := loadAt(p, 5*stride)
+	r6 := loadAt(p, 6*stride)
+	r7 := loadAt(p, 7*stride)
+	r8 := loadAt(p, 8*stride)
+	r9 := loadAt(p, 9*stride)
+	r10 := loadAt(p, 10*stride)
+	r11 := loadAt(p, 11*stride)
+	r12 := loadAt(p, 12*stride)
+	r13 := loadAt(p, 13*stride)
+	r14 := loadAt(p, 14*stride)
+	r15 := loadAt(p, 15*stride)
+	var c, t [16]u8x16
+	t[0], t[1] = r0.InterleaveLo(r8), r0.InterleaveHi(r8)
+	t[2], t[3] = r1.InterleaveLo(r9), r1.InterleaveHi(r9)
+	t[4], t[5] = r2.InterleaveLo(r10), r2.InterleaveHi(r10)
+	t[6], t[7] = r3.InterleaveLo(r11), r3.InterleaveHi(r11)
+	t[8], t[9] = r4.InterleaveLo(r12), r4.InterleaveHi(r12)
+	t[10], t[11] = r5.InterleaveLo(r13), r5.InterleaveHi(r13)
+	t[12], t[13] = r6.InterleaveLo(r14), r6.InterleaveHi(r14)
+	t[14], t[15] = r7.InterleaveLo(r15), r7.InterleaveHi(r15)
+	c[0], c[1] = t[0].InterleaveLo(t[8]), t[0].InterleaveHi(t[8])
+	c[2], c[3] = t[1].InterleaveLo(t[9]), t[1].InterleaveHi(t[9])
+	c[4], c[5] = t[2].InterleaveLo(t[10]), t[2].InterleaveHi(t[10])
+	c[6], c[7] = t[3].InterleaveLo(t[11]), t[3].InterleaveHi(t[11])
+	c[8], c[9] = t[4].InterleaveLo(t[12]), t[4].InterleaveHi(t[12])
+	c[10], c[11] = t[5].InterleaveLo(t[13]), t[5].InterleaveHi(t[13])
+	c[12], c[13] = t[6].InterleaveLo(t[14]), t[6].InterleaveHi(t[14])
+	c[14], c[15] = t[7].InterleaveLo(t[15]), t[7].InterleaveHi(t[15])
+	t[0], t[1] = c[0].InterleaveLo(c[8]), c[0].InterleaveHi(c[8])
+	t[2], t[3] = c[1].InterleaveLo(c[9]), c[1].InterleaveHi(c[9])
+	t[4], t[5] = c[2].InterleaveLo(c[10]), c[2].InterleaveHi(c[10])
+	t[6], t[7] = c[3].InterleaveLo(c[11]), c[3].InterleaveHi(c[11])
+	t[8], t[9] = c[4].InterleaveLo(c[12]), c[4].InterleaveHi(c[12])
+	t[10], t[11] = c[5].InterleaveLo(c[13]), c[5].InterleaveHi(c[13])
+	t[12], t[13] = c[6].InterleaveLo(c[14]), c[6].InterleaveHi(c[14])
+	t[14], t[15] = c[7].InterleaveLo(c[15]), c[7].InterleaveHi(c[15])
+	c[0], c[1] = t[0].InterleaveLo(t[8]), t[0].InterleaveHi(t[8])
+	c[2], c[3] = t[1].InterleaveLo(t[9]), t[1].InterleaveHi(t[9])
+	c[4], c[5] = t[2].InterleaveLo(t[10]), t[2].InterleaveHi(t[10])
+	c[6], c[7] = t[3].InterleaveLo(t[11]), t[3].InterleaveHi(t[11])
+	c[8], c[9] = t[4].InterleaveLo(t[12]), t[4].InterleaveHi(t[12])
+	c[10], c[11] = t[5].InterleaveLo(t[13]), t[5].InterleaveHi(t[13])
+	c[12], c[13] = t[6].InterleaveLo(t[14]), t[6].InterleaveHi(t[14])
+	c[14], c[15] = t[7].InterleaveLo(t[15]), t[7].InterleaveHi(t[15])
+	changed := false
+	for i := 0; i < 12; i += 4 {
+		v := (*[8]u8x16)(c[i:])
+		mask, steep := edgeMasks(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], e)
+		if mask.None() {
+			continue
+		}
+		v[2], v[3], v[4], v[5] = filterInner(v[2], v[3], v[4], v[5], mask, steep)
+		changed = true
+	}
+	if !changed {
+		return
+	}
+	t[0], t[1] = c[0].InterleaveLo(c[8]), c[0].InterleaveHi(c[8])
+	t[2], t[3] = c[1].InterleaveLo(c[9]), c[1].InterleaveHi(c[9])
+	t[4], t[5] = c[2].InterleaveLo(c[10]), c[2].InterleaveHi(c[10])
+	t[6], t[7] = c[3].InterleaveLo(c[11]), c[3].InterleaveHi(c[11])
+	t[8], t[9] = c[4].InterleaveLo(c[12]), c[4].InterleaveHi(c[12])
+	t[10], t[11] = c[5].InterleaveLo(c[13]), c[5].InterleaveHi(c[13])
+	t[12], t[13] = c[6].InterleaveLo(c[14]), c[6].InterleaveHi(c[14])
+	t[14], t[15] = c[7].InterleaveLo(c[15]), c[7].InterleaveHi(c[15])
+	c[0], c[1] = t[0].InterleaveLo(t[8]), t[0].InterleaveHi(t[8])
+	c[2], c[3] = t[1].InterleaveLo(t[9]), t[1].InterleaveHi(t[9])
+	c[4], c[5] = t[2].InterleaveLo(t[10]), t[2].InterleaveHi(t[10])
+	c[6], c[7] = t[3].InterleaveLo(t[11]), t[3].InterleaveHi(t[11])
+	c[8], c[9] = t[4].InterleaveLo(t[12]), t[4].InterleaveHi(t[12])
+	c[10], c[11] = t[5].InterleaveLo(t[13]), t[5].InterleaveHi(t[13])
+	c[12], c[13] = t[6].InterleaveLo(t[14]), t[6].InterleaveHi(t[14])
+	c[14], c[15] = t[7].InterleaveLo(t[15]), t[7].InterleaveHi(t[15])
+	t[0], t[1] = c[0].InterleaveLo(c[8]), c[0].InterleaveHi(c[8])
+	t[2], t[3] = c[1].InterleaveLo(c[9]), c[1].InterleaveHi(c[9])
+	t[4], t[5] = c[2].InterleaveLo(c[10]), c[2].InterleaveHi(c[10])
+	t[6], t[7] = c[3].InterleaveLo(c[11]), c[3].InterleaveHi(c[11])
+	t[8], t[9] = c[4].InterleaveLo(c[12]), c[4].InterleaveHi(c[12])
+	t[10], t[11] = c[5].InterleaveLo(c[13]), c[5].InterleaveHi(c[13])
+	t[12], t[13] = c[6].InterleaveLo(c[14]), c[6].InterleaveHi(c[14])
+	t[14], t[15] = c[7].InterleaveLo(c[15]), c[7].InterleaveHi(c[15])
+	c[0], c[1] = t[0].InterleaveLo(t[8]), t[0].InterleaveHi(t[8])
+	c[2], c[3] = t[1].InterleaveLo(t[9]), t[1].InterleaveHi(t[9])
+	c[4], c[5] = t[2].InterleaveLo(t[10]), t[2].InterleaveHi(t[10])
+	c[6], c[7] = t[3].InterleaveLo(t[11]), t[3].InterleaveHi(t[11])
+	c[8], c[9] = t[4].InterleaveLo(t[12]), t[4].InterleaveHi(t[12])
+	c[10], c[11] = t[5].InterleaveLo(t[13]), t[5].InterleaveHi(t[13])
+	c[12], c[13] = t[6].InterleaveLo(t[14]), t[6].InterleaveHi(t[14])
+	c[14], c[15] = t[7].InterleaveLo(t[15]), t[7].InterleaveHi(t[15])
+	storeAt(p, 0, c[0])
+	storeAt(p, stride, c[1])
+	storeAt(p, 2*stride, c[2])
+	storeAt(p, 3*stride, c[3])
+	storeAt(p, 4*stride, c[4])
+	storeAt(p, 5*stride, c[5])
+	storeAt(p, 6*stride, c[6])
+	storeAt(p, 7*stride, c[7])
+	storeAt(p, 8*stride, c[8])
+	storeAt(p, 9*stride, c[9])
+	storeAt(p, 10*stride, c[10])
+	storeAt(p, 11*stride, c[11])
+	storeAt(p, 12*stride, c[12])
+	storeAt(p, 13*stride, c[13])
+	storeAt(p, 14*stride, c[14])
+	storeAt(p, 15*stride, c[15])
 }
 
 // transpose8x8x2 transposes the 8x8 matrices in the low and high halves.

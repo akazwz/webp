@@ -189,6 +189,35 @@ func FilterColumns(a, b []byte, stride int, e Edge) {
 	filterScalar(b, 1, stride, e)
 }
 
+// FilterInnerColumns filters the three vertical edges inside a 16x16 block, from
+// left to right. The slice starts at the block.
+func FilterInnerColumns(p []byte, stride int, e Edge) {
+	if useSIMD {
+		filterInnerColumnsSIMD(p, stride, e)
+		return
+	}
+	for i := 0; i < 12; i += 4 {
+		filterScalar(p[i:], 1, stride, e)
+		filterScalar(p[i+8*stride:], 1, stride, e)
+	}
+}
+
+// Fill16 sets a 16x16 block to v.
+func Fill16(dst []byte, v byte) {
+	d := (*[15*Stride + 16]byte)(dst)
+	if useSIMD {
+		fill16SIMD(d, v)
+		return
+	}
+	row := d[:16]
+	for i := range row {
+		row[i] = v
+	}
+	for y := 1; y < 16; y++ {
+		copy(d[y*Stride:][:16], row)
+	}
+}
+
 // Bins4 replaces each coefficient by its histogram bin, min(|c|/8, 31).
 func Bins4(c *[4]Block) {
 	if useSIMD {
