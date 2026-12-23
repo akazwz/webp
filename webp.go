@@ -31,7 +31,8 @@ const MaxDimension = vp8.MaxDimension
 // DefaultQuality is the quality used if Options does not set one.
 const DefaultQuality = 75
 
-// CompressionLevel trades encoding speed for size.
+// CompressionLevel trades encoding speed for size. The zero value is
+// DefaultCompression.
 type CompressionLevel int
 
 const (
@@ -75,6 +76,9 @@ func (e encodeError) Error() string { return "webp: " + string(e) }
 // with loss at DefaultQuality.
 //
 // Colors have 8 bits per channel. Transparency is always lossless.
+//
+// The output does not depend on the number of processors, but may change
+// between versions of this package.
 func Encode(w io.Writer, m image.Image, o *Options) error {
 	s, err := newSettings(o)
 	if err != nil {

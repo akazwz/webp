@@ -28,7 +28,7 @@ anim, err := webp.DecodeAll(r)
 err = webp.EncodeAll(w, &webp.Animation{Images: images, Delay: delays}, nil)
 ```
 
-`Options.Compression` trades speed for size: `BestSpeed`, `DefaultCompression` or `BestCompression`.
+`Options.Compression` trades speed for size: `BestSpeed`, `DefaultCompression` or `BestCompression`. For the lossless images of the comparison below, `BestSpeed` takes a fifth of the time of the default and makes files 16% larger; `BestCompression` takes four times as long and makes them 4% smaller.
 
 `Decode` returns `*image.YCbCr` for lossy images, `*image.NYCbCrA` if they have transparency, and `*image.NRGBA` for lossless ones. For animations it returns the first image. The example of `EncodeAll` shows how to convert a GIF.
 
@@ -44,7 +44,9 @@ Time relative to libwebp (commit 37320dd, with SIMD), in total for 23 photos, sc
 
 These are the default settings of both. Lossless files are equally large in total. Lossy ones are 1.7% smaller than those of libwebp, with a quality that is 0.27 dB (PSNR) lower.
 
-Large images use up to `GOMAXPROCS` goroutines. That shortens the time for an image, but does not save processor time, so a server that handles many images at once gains little. The output does not depend on the number of processors.
+The times of libwebp are those its tools report. Called from within one process, its decoder has a larger lead on one core: decoding here then takes about 1.2 times as long.
+
+Large images use up to `GOMAXPROCS` goroutines. That shortens the time for an image, but does not save processor time, so a server that handles many images at once gains little. The output does not depend on the number of processors, but may change between versions of this library.
 
 With Go 1.27, and thus without SIMD, lossy images take 2.6 times as long to encode and 2.4 times as long to decode as with Go 1.28. `mise run compare` measures your own images; add `-- -mt` to let libwebp use several threads.
 
