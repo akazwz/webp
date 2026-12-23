@@ -150,24 +150,30 @@ type encoded struct {
 func encodeImage(m image.Image, s settings) (encoded, error) {
 	width, height := m.Bounds().Dx(), m.Bounds().Dy()
 	if s.Lossless {
-		pix := packedPixels(m)
-		e := encoded{lossless: true, data: vp8l.Encode(pix, width, height, s.lossless)}
-		for _, p := range pix {
-			e.hasAlpha = e.hasAlpha || p>>24 != 255
-		}
-		return e, nil
+		pix, pixBuf, opaque := packedPixels(m)
+		defer vp8l.ReleasePixels(pixBuf)
+		return encoded{
+			lossless: true,
+			data:     vp8l.EncodeOwned(pix, width, height, !opaque, s.lossless),
+			hasAlpha: !opaque,
+		}, nil
 	}
 	var e encoded
 	pic, alpha := newPicture(m)
+	defer pic.Release()
 	e.hasAlpha = alpha != nil
 	var err error
-	par.Do(par.Workers(2), 2, func(i int) {
-		if i == 0 {
-			e.data, err = vp8.Encode(pic, vp8.Options{Quality: float64(s.Quality), Effort: s.lossy})
-		} else if alpha != nil {
-			e.alpha = encodeAlpha(alpha, width, height, s.lossless)
-		}
-	})
+	if alpha == nil {
+		e.data, err = vp8.Encode(pic, vp8.Options{Quality: float64(s.Quality), Effort: s.lossy})
+	} else {
+		par.Do(par.Workers(2), 2, func(i int) {
+			if i == 0 {
+				e.data, err = vp8.Encode(pic, vp8.Options{Quality: float64(s.Quality), Effort: s.lossy})
+			} else {
+				e.alpha = encodeAlpha(alpha, width, height, s.lossless)
+			}
+		})
+	}
 	if err != nil {
 		return e, encodeError(err.Error())
 	}
@@ -194,49 +200,150 @@ const (
 	flagICC       = 0x20
 )
 
-// A container collects the chunks of a RIFF file.
-type container struct{ buf []byte }
+// A container collects the chunks of a RIFF file without copying chunk payloads.
+type containerChunk struct {
+	id      string
+	data    []byte
+	hdrSize uint32 // written in the chunk's 4-byte size field (equals len(data) unless overridden by ANMF)
+}
+
+type container struct {
+	inline [8]containerChunk
+	n      int
+	extra  []containerChunk
+	vp8x   [10]byte
+	size   int64 // bytes after the 12-byte RIFF+size+WEBP header
+}
 
 const containerHeader = 12
 
-func (c *container) add(id string, data []byte) {
-	if c.buf == nil {
-		c.buf = make([]byte, 0, containerHeader+8+len(data)+1)
-		c.buf = append(c.buf, "RIFF\x00\x00\x00\x00WEBP"...)
+func (c *container) add(id string, data []byte) int {
+	ch := containerChunk{id: id, data: data, hdrSize: uint32(len(data))}
+	idx := c.n + len(c.extra)
+	if c.n < len(c.inline) {
+		c.inline[c.n] = ch
+		c.n++
+	} else {
+		c.extra = append(c.extra, ch)
 	}
-	c.buf = append(c.buf, id...)
-	c.buf = binary.LittleEndian.AppendUint32(c.buf, uint32(len(data)))
-	c.buf = append(c.buf, data...)
-	if len(data)&1 != 0 {
-		c.buf = append(c.buf, 0)
+	c.size += 8 + int64(len(data)) + int64(len(data)&1)
+	return idx
+}
+
+func (c *container) setChunkSize(idx int, size uint32) {
+	if idx < len(c.inline) {
+		c.inline[idx].hdrSize = size
+	} else {
+		c.extra[idx-len(c.inline)].hdrSize = size
 	}
 }
 
 // addHeader adds the chunk that has to come first unless there is only an image.
 func (c *container) addHeader(flags byte, width, height int) {
-	var x [10]byte
-	x[0] = flags
-	putUint24(x[4:], width-1)
-	putUint24(x[7:], height-1)
-	c.add("VP8X", x[:])
+	c.vp8x = [10]byte{}
+	c.vp8x[0] = flags
+	putUint24(c.vp8x[4:], width-1)
+	putUint24(c.vp8x[7:], height-1)
+	c.add("VP8X", c.vp8x[:])
+}
+
+func (c *container) forEachChunk(fn func(containerChunk) error) error {
+	for i := range c.n {
+		if err := fn(c.inline[i]); err != nil {
+			return err
+		}
+	}
+	for _, ch := range c.extra {
+		if err := fn(ch); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // finish adds the metadata that comes last and writes the file.
 func (c *container) finish(w io.Writer, m *Metadata) error {
-	if int64(len(c.buf))+m.size() > maxFileSize {
+	if containerHeader+c.size+m.size() > maxFileSize {
 		return encodeError("file size limit exceeded")
 	}
 	c.addMetadata(m)
-	_, err := w.Write(c.bytes())
-	return err
+	if c.n == 0 {
+		return nil
+	}
+	var hdr [containerHeader + 8]byte
+	copy(hdr[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(hdr[4:8], uint32(4+c.size))
+	copy(hdr[8:12], "WEBP")
+	first := c.inline[0]
+	copy(hdr[12:16], first.id)
+	binary.LittleEndian.PutUint32(hdr[16:20], first.hdrSize)
+	if _, err := w.Write(hdr[:]); err != nil {
+		return err
+	}
+	if len(first.data) > 0 {
+		if _, err := w.Write(first.data); err != nil {
+			return err
+		}
+		if len(first.data)&1 != 0 {
+			var pad [1]byte
+			if _, err := w.Write(pad[:]); err != nil {
+				return err
+			}
+		}
+	}
+	writeChunk := func(ch containerChunk) error {
+		var chHdr [8]byte
+		copy(chHdr[0:4], ch.id)
+		binary.LittleEndian.PutUint32(chHdr[4:8], ch.hdrSize)
+		if _, err := w.Write(chHdr[:]); err != nil {
+			return err
+		}
+		if len(ch.data) > 0 {
+			if _, err := w.Write(ch.data); err != nil {
+				return err
+			}
+			if len(ch.data)&1 != 0 {
+				var pad [1]byte
+				if _, err := w.Write(pad[:]); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	for i := 1; i < c.n; i++ {
+		if err := writeChunk(c.inline[i]); err != nil {
+			return err
+		}
+	}
+	for _, ch := range c.extra {
+		if err := writeChunk(ch); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // maxFileSize is the limit for RIFF files that libwebp accepts.
 const maxFileSize = 1<<32 - 10
 
 func (c *container) bytes() []byte {
-	binary.LittleEndian.PutUint32(c.buf[4:], uint32(len(c.buf)-8))
-	return c.buf
+	if c.n == 0 {
+		return nil
+	}
+	buf := make([]byte, 0, containerHeader+int(c.size))
+	buf = append(buf, "RIFF\x00\x00\x00\x00WEBP"...)
+	_ = c.forEachChunk(func(ch containerChunk) error {
+		buf = append(buf, ch.id...)
+		buf = binary.LittleEndian.AppendUint32(buf, ch.hdrSize)
+		buf = append(buf, ch.data...)
+		if len(ch.data)&1 != 0 {
+			buf = append(buf, 0)
+		}
+		return nil
+	})
+	binary.LittleEndian.PutUint32(buf[4:], uint32(len(buf)-8))
+	return buf
 }
 
 func putUint24(b []byte, v int) { b[0], b[1], b[2] = byte(v), byte(v>>8), byte(v>>16) }

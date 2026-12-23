@@ -14,6 +14,11 @@ func xlogx(v uint32) float32 {
 	if v < uint32(len(xlogxTable)) {
 		return xlogxTable[v]
 	}
+	return xlogxSlow(v)
+}
+
+//go:noinline
+func xlogxSlow(v uint32) float32 {
 	// Interpolate the logarithm of the upper twelve bits.
 	shift := bits.Len32(v) - 12
 	m := v >> shift
@@ -61,6 +66,43 @@ func (r *runningCounts) add(c *[256]uint32) {
 			r.terms[i] = x
 		}
 	}
+}
+
+// addMask is like add but visits only the bins set in mask, in ascending order.
+func (r *runningCounts) addMask(c *[256]uint32, mask *[4]uint64) {
+	for w := range 4 {
+		m := mask[w]
+		base := w * 64
+		for m != 0 {
+			i := base + bits.TrailingZeros64(m)
+			m &= m - 1
+			v := c[i]
+			r.counts[i] += v
+			r.total += v
+			x := xlogx(r.counts[i])
+			r.sum += x - r.terms[i]
+			r.terms[i] = x
+		}
+	}
+}
+
+// combinedEntropyMask returns the exact same float32 sum as combinedEntropy
+// while visiting only the non-zero bins marked in mask, in ascending order.
+func (r *runningCounts) combinedEntropyMask(c *[256]uint32, mask *[4]uint64) float32 {
+	var total uint32
+	sum := r.sum
+	for w := range 4 {
+		m := mask[w]
+		base := w * 64
+		for m != 0 {
+			i := base + bits.TrailingZeros64(m)
+			m &= m - 1
+			v := c[i]
+			total += v
+			sum += xlogx(v) + xlogx(v+r.counts[i]) - r.terms[i]
+		}
+	}
+	return xlogx(total) + xlogx(total+r.total) - sum
 }
 
 // combinedEntropy returns the entropy of c plus that of r with c added.
@@ -116,19 +158,56 @@ type symbolCount struct {
 
 // add returns the summary after adding symbols, given in ascending order, to
 // counts, which s summarizes. It leaves counts unchanged.
-func (s summary) add(counts []uint32, symbols []symbolCount) summary {
+func (s summary) add(counts []uint32, symbols []symbolCount, otherTotal uint32) summary {
 	gain := float32(0)
 	before := int32(-1) // the last symbol that is new
+	n := len(counts)
+	if s.total+otherTotal < uint32(len(xlogxTable)) {
+		tbl := &xlogxTable
+		for _, c := range symbols {
+			i := int(c.symbol)
+			old := counts[i]
+			sum := old + c.count
+			s.total += c.count
+			s.peak = max(s.peak, sum)
+			if old != 0 {
+				gain += tbl[sum&4095] - tbl[old&4095]
+				continue
+			}
+			gain += tbl[sum&4095]
+			s.used++
+			if i > 0 && (counts[i-1] != 0 || before == c.symbol-1) {
+				s.changes--
+			} else {
+				s.changes++
+			}
+			if i+1 < n {
+				if counts[i+1] != 0 {
+					s.changes--
+				} else {
+					s.changes++
+				}
+			}
+			before = c.symbol
+		}
+		s.entropy += gain
+		return s
+	}
 	for _, c := range symbols {
 		i := int(c.symbol)
 		old := counts[i]
 		sum := old + c.count
 		s.total += c.count
 		s.peak = max(s.peak, sum)
-		gain += xlogx(sum) - xlogx(old)
 		if old != 0 {
+			if sum < uint32(len(xlogxTable)) {
+				gain += xlogxTable[sum] - xlogxTable[old]
+			} else {
+				gain += xlogx(sum) - xlogx(old)
+			}
 			continue
 		}
+		gain += xlogx(sum)
 		s.used++
 		// Each neighbor without a count makes for another change. Between
 		// other neighbors and this symbol, there no longer is one.
@@ -137,7 +216,7 @@ func (s summary) add(counts []uint32, symbols []symbolCount) summary {
 		} else {
 			s.changes++
 		}
-		if i+1 < len(counts) {
+		if i+1 < n {
 			if counts[i+1] != 0 {
 				s.changes--
 			} else {
@@ -242,12 +321,17 @@ func (h *histogram) empty() bool { return len(h.symbols) == 0 }
 // mergedCost returns the cost of h and o together, or something larger than
 // limit once that is certain. The costs of both must be up to date.
 func (h *histogram) mergedCost(o *histogram, limit float32) float32 {
+	var lower [5]float32
 	cost := float32(0)
 	for i := range h.parts {
 		// Merging never makes a part cheaper than its costlier half.
-		cost += float32(max(h.parts[i], o.parts[i]) * 0.99)
+		l := float32(max(h.parts[i], o.parts[i]) * 0.99)
+		lower[i] = l
+		cost += l
 	}
-	for i := range h.parts {
+	// Evaluate the largest and most discriminative parts (Green, Red, Blue)
+	// first so pairs exceeding limit bail out before touching remaining parts.
+	for _, i := range [5]int{4, 0, 1, 3, 2} {
 		if cost > limit {
 			return cost
 		}
@@ -256,8 +340,16 @@ func (h *histogram) mergedCost(o *histogram, limit float32) float32 {
 		if a.summaries[i].used < b.summaries[i].used {
 			a, b = b, a
 		}
-		s := a.summaries[i].add(a.part(i), b.symbols[b.ends[i]:b.ends[i+1]])
-		cost += s.cost() - float32(max(h.parts[i], o.parts[i])*0.99)
+		var partCost float32
+		if b.summaries[i].used == 0 {
+			partCost = a.parts[i]
+		} else if a.summaries[i].used == 1 && b.summaries[i].used == 1 && a.symbols[a.ends[i]].symbol == b.symbols[b.ends[i]].symbol {
+			partCost = 12
+		} else {
+			s := a.summaries[i].add(a.part(i), b.symbols[b.ends[i]:b.ends[i+1]], b.summaries[i].total)
+			partCost = s.cost()
+		}
+		cost += partCost - lower[i]
 	}
 	return cost
 }
@@ -273,6 +365,7 @@ func (h *histogram) add(t token) {
 	c := h.counts
 	switch {
 	case t.n == 0:
+		_ = c[histCache-1]
 		c[histRed+t.v>>16&255]++
 		c[histBlue+t.v&255]++
 		c[histAlpha+t.v>>24]++
@@ -280,9 +373,7 @@ func (h *histogram) add(t token) {
 	case t.n < 0:
 		c[histCache+t.v]++
 	default:
-		s, _, _ := prefixCode(int(t.n))
-		c[histGreen+numLiterals+s]++
-		s, _, _ = prefixCode(int(t.v))
-		c[histDist+s]++
+		c[histGreen+numLiterals+int(prefixSym[(t.n-1)&(maxMatch-1)])]++
+		c[histDist+prefixSymbol(int(t.v))]++
 	}
 }

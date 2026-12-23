@@ -245,7 +245,7 @@ type animationFrame struct {
 }
 
 func (c *container) addFrame(f *animationFrame) {
-	start := len(c.buf)
+	start := c.size
 	var h [16]byte
 	putUint24(h[0:], f.rect.Min.X/2)
 	putUint24(h[3:], f.rect.Min.Y/2)
@@ -258,9 +258,9 @@ func (c *container) addFrame(f *animationFrame) {
 	if f.overwrite {
 		h[15] |= frameOverwrite
 	}
-	c.add("ANMF", h[:])
+	idx := c.add("ANMF", h[:])
 	f.image.addTo(c)
-	binary.LittleEndian.PutUint32(c.buf[start+4:], uint32(len(c.buf)-start-8))
+	c.setChunkSize(idx, uint32(c.size-start-8))
 }
 
 // A planner decides which part of each image to store.

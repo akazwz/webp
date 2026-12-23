@@ -93,3 +93,19 @@ func predictAll4Scalar(dst []byte, b *[16]byte) {
 		predict4Scalar(dst[mode>>3*4*Stride+mode&7*4:], b, &s, mode)
 	}
 }
+
+func predictBasic4Scalar(dst []byte, b *[16]byte) {
+	var s smoother
+	s.init(b)
+	for mode := range 4 {
+		predict4Scalar(dst[mode*4:], b, &s, mode)
+	}
+}
+
+func predictDiag4Scalar(dst []byte, b *[16]byte) {
+	var s smoother
+	s.init(b)
+	for mode := 4; mode < numModes; mode++ {
+		predict4Scalar(dst[mode>>3*4*Stride+mode&7*4:], b, &s, mode)
+	}
+}

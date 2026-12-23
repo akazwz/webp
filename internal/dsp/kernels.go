@@ -9,6 +9,24 @@ func ForwardDCT4(src, pred []byte, out *[4]Block) {
 	forwardDCT4Scalar(src, pred, out)
 }
 
+// ForwardDCT2 transforms the differences src-pred of two horizontally adjacent blocks.
+func ForwardDCT2(src, pred []byte, out *[2]Block) {
+	if useSIMD {
+		forwardDCT2SIMD(src, pred, out)
+		return
+	}
+	forwardDCT2Scalar(src, pred, out)
+}
+
+// ForwardDCT transforms the differences src-pred of a single 4x4 block.
+func ForwardDCT(src, pred []byte, out *Block) {
+	if useSIMD {
+		forwardDCTSIMD(src, pred, out)
+		return
+	}
+	forwardDCTScalar(src, pred, out)
+}
+
 // InverseDCT4 adds the inverse transforms of four blocks to pred and stores
 // the result in dst.
 func InverseDCT4(pred []byte, in *[4]Block, dst []byte) {
@@ -17,6 +35,35 @@ func InverseDCT4(pred []byte, in *[4]Block, dst []byte) {
 		return
 	}
 	inverseDCT4Scalar(pred, in, dst)
+}
+
+// InverseDCT4Fast is InverseDCT4 when all input coefficients are known to lie
+// within [-2200, 2200].
+func InverseDCT4Fast(pred []byte, in *[4]Block, dst []byte) {
+	if useSIMD {
+		inverseDCT4FastSIMD(pred, in, dst)
+		return
+	}
+	inverseDCT4Scalar(pred, in, dst)
+}
+
+// InverseDCT2 adds the inverse transforms of two horizontally adjacent blocks
+// to pred and stores the result in dst.
+func InverseDCT2(pred []byte, in *[2]Block, dst []byte) {
+	if useSIMD {
+		inverseDCT2SIMD(pred, in, dst)
+		return
+	}
+	inverseDCT2Scalar(pred, in, dst)
+}
+
+// AddDC4 adds four DC-only inverse transforms to pred and stores the result in dst.
+func AddDC4(pred []byte, dc *[4]int16, dst []byte) {
+	if useSIMD {
+		addDC4SIMD(pred, dc, dst)
+		return
+	}
+	addDC4Scalar(pred, dc, dst)
 }
 
 // Quantize4 quantizes four blocks. It stores the levels in zigzag order,
@@ -29,6 +76,22 @@ func Quantize4(coeffs, levels *[4]Block, m *Matrix) (nonZero uint64) {
 	return quantize4Scalar(coeffs, levels, m)
 }
 
+// Quantize2 quantizes two blocks and returns their packed 32-bit non-zero mask.
+func Quantize2(coeffs, levels *[2]Block, m *Matrix) (nonZero uint32) {
+	if useSIMD {
+		return quantize2SIMD(coeffs, levels, m)
+	}
+	return quantize2Scalar(coeffs, levels, m)
+}
+
+// Quantize is Quantize4 for a single block.
+func Quantize(in, out *Block, m *Matrix) (nonZero uint16) {
+	if useSIMD {
+		return quantizeSIMD(in, out, m)
+	}
+	return quantizeScalar(in, out, m)
+}
+
 // Texture4 computes the weighted sum of absolute Hadamard coefficients of four
 // blocks. The difference between source and reconstruction estimates how much
 // texture was lost.
@@ -38,6 +101,24 @@ func Texture4(p []byte, out *[4]int32) {
 		return
 	}
 	texture4Scalar(p, out)
+}
+
+// Texture4AC computes Texture4 and also returns the sum of AC texture energies
+// (excluding the DC term 38*sum(block)) across the four blocks.
+func Texture4AC(p []byte, out *[4]int32) int32 {
+	if useSIMD {
+		return texture4ACSIMD(p, out)
+	}
+	return texture4ACScalar(p, out)
+}
+
+// Texture2 computes Texture4 for two horizontally adjacent blocks.
+func Texture2(p []byte, out *[2]int32) {
+	if useSIMD {
+		texture2SIMD(p, out)
+		return
+	}
+	texture2Scalar(p, out)
 }
 
 // SSE16 returns the sum of squared differences of two 16-pixel wide areas.
@@ -55,6 +136,15 @@ func SSE4(a, b []byte, out *[4]int32) {
 		return
 	}
 	sse4Scalar(a, b, out)
+}
+
+// SSE2 returns the sum of squared differences of two horizontally adjacent blocks.
+func SSE2(a, b []byte, out *[2]int32) {
+	if useSIMD {
+		sse2SIMD(a, b, out)
+		return
+	}
+	sse2Scalar(a, b, out)
 }
 
 // An Edge describes how the VP8 loop filter treats an edge between blocks.
@@ -117,6 +207,25 @@ func InverseDCT(p []byte, in *Block) {
 	inverseDCTScalar(p, in, p)
 }
 
+// InverseDCTFast is InverseDCT when all input coefficients are known to lie
+// within [-2200, 2200].
+func InverseDCTFast(p []byte, in *Block) {
+	if useSIMD {
+		inverseDCTFastSIMD(p, in)
+		return
+	}
+	inverseDCTScalar(p, in, p)
+}
+
+// AddDC adds v to every sample of a single 4x4 block in place, clipping to [0, 255].
+func AddDC(p []byte, v int) {
+	if useSIMD {
+		addDCSIMD(p, v)
+		return
+	}
+	addDCScalar(p, v)
+}
+
 // Predict4 writes the prediction of a 4x4 block for one of the ten VP8 modes:
 // DC, TM, VE, HE, RD, VR, LD, VL, HD and HU. The border holds, in order, the
 // left samples from bottom to top, the corner, and eight samples above. The
@@ -151,6 +260,48 @@ func PredictAll4(dst []byte, border *[16]byte) {
 	predictAll4Scalar(dst, border)
 }
 
+// PredictBasic4 writes the four basic 4x4 predictions (DC, TM, V, H) into the
+// first four block slots of dst.
+func PredictBasic4(dst []byte, border *[16]byte) {
+	if useSIMD {
+		predictBasic4SIMD(dst, border)
+		return
+	}
+	predictBasic4Scalar(dst, border)
+}
+
+// PredictDiag4 writes the six diagonal 4x4 predictions (RD, VR, LD, VL, HD, HU)
+// into slots 4..9 of dst. It may overwrite the two blocks after those.
+func PredictDiag4(dst []byte, border *[16]byte) {
+	if useSIMD {
+		predictDiag4SIMD(dst, border)
+		return
+	}
+	predictDiag4Scalar(dst, border)
+}
+
+// NonZeroMask256 sets bit i in mask for each non-zero entry counts[i].
+func NonZeroMask256(counts *[256]uint32, mask *[4]uint64) {
+	if useSIMD {
+		nonZeroMask256SIMD(counts, mask)
+		return
+	}
+	nonZeroMask256Scalar(counts, mask)
+}
+
+func nonZeroMask256Scalar(counts *[256]uint32, mask *[4]uint64) {
+	for w := range 4 {
+		base := w * 64
+		var m uint64
+		for i := range 64 {
+			if counts[base+i] != 0 {
+				m |= 1 << uint(i)
+			}
+		}
+		mask[w] = m
+	}
+}
+
 // ExpandLuma converts samples from limited range, 16 to 235, to full range.
 func ExpandLuma(p []byte) {
 	if useSIMD {
@@ -182,4 +333,25 @@ func Luma(dst, rgba []byte) {
 		p := rgba[4*i:][:4]
 		dst[i] = byte((16839*uint32(p[0]) + 33059*uint32(p[1]) + 6420*uint32(p[2]) + 16<<16 + 1<<15) >> 16)
 	}
+}
+
+// RGBAtoYUV420 converts two rows of RGBA pixels (even width) to limited range
+// BT.601 luma and 2x2-averaged chroma. It also reports whether every converted
+// pixel had alpha == 255.
+func RGBAtoYUV420(y0, y1, u, v, r0, r1 []byte) (opaque bool) {
+	w := len(y0) &^ 1
+	y0, y1 = y0[:w], y1[:w]
+	u, v = u[:w/2], v[:w/2]
+	r0, r1 = r0[:4*w], r1[:4*w]
+	n := 0
+	opaque = true
+	if useSIMD {
+		n, opaque = rgbaToYUV420SIMD(y0, y1, u, v, r0, r1)
+	}
+	if n < w {
+		if !rgbaToYUV420Scalar(y0[n:], y1[n:], u[n/2:], v[n/2:], r0[4*n:], r1[4*n:]) {
+			opaque = false
+		}
+	}
+	return opaque
 }

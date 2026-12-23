@@ -33,8 +33,10 @@ const (
 // codeLengthOrder is the order in which code length code lengths are stored.
 var codeLengthOrder = [19]uint8{17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
 
+const cacheMul = 0x1e35a7bd
+
 func cacheIndex(pixel uint32, bits int) uint32 {
-	return pixel * 0x1e35a7bd >> (32 - uint(bits)&31)
+	return pixel * cacheMul >> (32 - uint(bits)&31)
 }
 
 // tiles returns the number of tiles of 1<<bits pixels that cover size pixels.
@@ -88,6 +90,21 @@ func distanceFromCode(code, width int) int {
 }
 
 func distanceToCode(dist, width int) int {
+	if dist > 7*width+8 {
+		return dist + len(nearby)
+	}
+	if dist < width {
+		if dist <= 8 {
+			return int(nearbyCodes[8-dist]) + 1
+		}
+		if dist > width-8 {
+			return int(nearbyCodes[24+width-dist]) + 1
+		}
+		return dist + len(nearby)
+	}
+	if dist == width {
+		return 1
+	}
 	y := dist / width
 	x := dist - y*width
 	if x <= 8 && y < 8 {
@@ -97,6 +114,30 @@ func distanceToCode(dist, width int) int {
 		return int(nearbyCodes[(y+1)<<4+8+width-x]) + 1
 	}
 	return dist + len(nearby)
+}
+
+// prefixSym maps a length or small distance code (1..maxMatch, indexed by v-1)
+// to its symbol. prefixPacked packs symbol | extraBits<<8 | extra<<16.
+var (
+	prefixSym    [maxMatch]uint8
+	prefixPacked [maxMatch]uint32
+)
+
+func init() {
+	for v := 1; v <= maxMatch; v++ {
+		s, eb, extra := prefixCode(v)
+		prefixSym[v-1] = uint8(s)
+		prefixPacked[v-1] = uint32(s) | uint32(eb)<<8 | extra<<16
+	}
+}
+
+func prefixSymbol(v int) int {
+	if uint(v-1) < maxMatch {
+		return int(prefixSym[v-1])
+	}
+	v--
+	h := bits.Len32(uint32(v)) - 1
+	return 2*h + v>>uint((h-1)&31)&1
 }
 
 // prefixCode splits a length or distance code into a symbol and extra bits.

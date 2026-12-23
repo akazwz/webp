@@ -1,6 +1,7 @@
 package vp8
 
 import (
+	"math/bits"
 	"sync"
 
 	"github.com/akazwz/webp/internal/dsp"
@@ -8,98 +9,129 @@ import (
 )
 
 // analyze measures how well each macroblock compresses and groups them into
-// segments, so that bits go where artifacts would be visible.
+// segments, so that bits go where artifacts would be visible. For non-fast
+// efforts it also caches each macroblock's source Hadamard textures for reuse
+// during mode decision.
 func (e *encoder) analyze() {
 	var mu sync.Mutex
 	var histogram [256]int
 	sumUV := 0
-	par.Each(par.Workers(len(e.mbs)/minMBsPerWorker), e.mbH, func() func(y int) {
-		w := e.newMBEncoder()
+	workers := par.Workers(len(e.mbs) / minMBsPerWorker)
+	borrowed := make([]*mbEncoder, 0, workers)
+	par.Each(workers, e.mbH, func() func(y int) {
+		w := e.acquireMBEncoder()
+		mu.Lock()
+		borrowed = append(borrowed, w)
+		mu.Unlock()
 		return func(y int) {
-			chroma := w.analyzeRow(y)
+			var localHist [256]int
+			chroma := w.analyzeRow(y, &localHist)
 			mu.Lock()
-			defer mu.Unlock()
 			sumUV += chroma
-			for i := range e.mbs[y*e.mbW:][:e.mbW] {
-				histogram[e.mbs[y*e.mbW+i].alpha]++
+			for a, n := range localHist {
+				if n != 0 {
+					histogram[a] += n
+				}
 			}
+			mu.Unlock()
 		}
 	})
+	for _, w := range borrowed {
+		w.release()
+	}
 	e.alphaUV = sumUV / len(e.mbs)
 	e.assignSegments(&histogram)
 }
 
-// analyzeRow sets the alpha values of a row. It returns the sum of those of
-// chroma alone.
-func (e *mbEncoder) analyzeRow(y int) int {
-	pic := e.pic
-	stY, stC := pic.Stride(), pic.Stride()/2
-	e.startRow(y)
-	if y > 0 {
-		// Predict from the source, for lack of a reconstruction.
-		e.topY = pic.Y[(16*y-1)*stY:][:stY]
-		e.topU, e.topV = pic.U[(8*y-1)*stC:][:stC], pic.V[(8*y-1)*stC:][:stC]
-	}
-	sumUV := 0
-	for e.x = 0; e.x < e.mbW; e.x++ {
-		e.load()
-		const modes = modeTM + 1
-		e.predictLuma(modes)
-		e.predictChroma(modes)
-		luma, chroma := 0, 0
-		for mode := range modes {
-			luma = max(luma, e.spread(e.src[:], e.pred[pred16[mode]:], 16))
-			chroma = max(chroma, e.spread(e.src[offU:], e.pred[predC[mode]:], 8))
-		}
-		e.mb.alpha = uint8(clamp(255-(3*luma+chroma+2)>>2, 0, 255))
-		sumUV += chroma
-
-		for y := 0; y < 16; y++ {
-			e.leftY[1+y] = e.src[y*stride+15]
-		}
-		for y := 0; y < 8; y++ {
-			e.leftU[1+y] = e.src[y*stride+offU+7]
-			e.leftV[1+y] = e.src[y*stride+offV+7]
-		}
-		e.leftY[0], e.leftU[0], e.leftV[0] = 127, 127, 127
-		if y > 0 {
-			e.leftY[0], e.leftU[0], e.leftV[0] = e.topY[16*e.x+15], e.topU[8*e.x+7], e.topV[8*e.x+7]
-		}
-	}
-	return sumUV
-}
-
-// spread is high if the coefficients of the residuals spread far relative to
-// their main peak.
-func (e *mbEncoder) spread(src, pred []byte, rows int) int {
-	if dsp.SSE16(src, pred, rows) == 0 {
+func isqrt64(n uint64) int {
+	if n == 0 {
 		return 0
 	}
-	// Separate counters avoid waiting for the previous increment, as most
-	// coefficients fall into the first bin.
-	var n [4][32]uint8
-	var c [4]block
-	for y := 0; y < rows; y += 4 {
-		dsp.ForwardDCT4(src[y*stride:], pred[y*stride:], &c)
-		dsp.Bins4(&c)
-		for i := range c {
-			for k := 0; k < 16; k += 4 {
-				v := (*[4]int16)(c[i][k:])
-				n[0][v[0]&31]++
-				n[1][v[1]&31]++
-				n[2][v[2]&31]++
-				n[3][v[3]&31]++
+	x := uint64(1) << ((bits.Len64(n) + 1) >> 1)
+	for {
+		y := (x + n/x) >> 1
+		if y >= x {
+			return int(x)
+		}
+		x = y
+	}
+}
+
+// analyzeRow sets the alpha values of a row. It returns the sum of those of
+// chroma alone.
+func (e *mbEncoder) analyzeRow(y int, hist *[256]int) int {
+	e.y = y
+	sumUV := 0
+	if e.opts.Effort == EffortFast {
+		pic := e.pic
+		yStride := pic.Stride()
+		cStride := yStride >> 1
+		yRowBase := 16 * y * yStride
+		cRowBase := 8 * y * cStride
+		mbs := e.mbs[y*e.mbW:]
+		for x := range e.mbW {
+			yb := yRowBase + 16*x
+			r0 := pic.Y[yb+1*yStride : yb+1*yStride+16]
+			r1 := pic.Y[yb+5*yStride : yb+5*yStride+16]
+			r2 := pic.Y[yb+9*yStride : yb+9*yStride+16]
+			r3 := pic.Y[yb+13*yStride : yb+13*yStride+16]
+			a0, a1, a2, a3 := int(r0[1]), int(r0[5]), int(r0[9]), int(r0[13])
+			b0, b1, b2, b3 := int(r1[2]), int(r1[6]), int(r1[10]), int(r1[14])
+			c0, c1, c2, c3 := int(r2[3]), int(r2[7]), int(r2[11]), int(r2[15])
+			d0, d1, d2, d3 := int(r3[0]), int(r3[4]), int(r3[8]), int(r3[12])
+			sy := a0 + a1 + a2 + a3 + b0 + b1 + b2 + b3 + c0 + c1 + c2 + c3 + d0 + d1 + d2 + d3
+			sy2 := a0*a0 + a1*a1 + a2*a2 + a3*a3 +
+				b0*b0 + b1*b1 + b2*b2 + b3*b3 +
+				c0*c0 + c1*c1 + c2*c2 + c3*c3 +
+				d0*d0 + d1*d1 + d2*d2 + d3*d3
+			sseY := 16*sy2 - sy*sy
+
+			cb := cRowBase + 8*x
+			su, su2, sv, sv2 := 0, 0, 0, 0
+			for ry := 1; ry < 8; ry += 4 {
+				ru := pic.U[cb+ry*cStride : cb+ry*cStride+8]
+				rv := pic.V[cb+ry*cStride : cb+ry*cStride+8]
+				u0, u1, u2, u3 := int(ru[1]), int(ru[3]), int(ru[5]), int(ru[7])
+				v0, v1, v2, v3 := int(rv[1]), int(rv[3]), int(rv[5]), int(rv[7])
+				su += u0 + u1 + u2 + u3
+				su2 += u0*u0 + u1*u1 + u2*u2 + u3*u3
+				sv += v0 + v1 + v2 + v3
+				sv2 += v0*v0 + v1*v1 + v2*v2 + v3*v3
 			}
+			sseC := (8*su2 - su*su) + (8*sv2 - sv*sv)
+
+			luma := min(isqrt64(uint64(sseY))*255/700, 255)
+			chroma := min(isqrt64(uint64(2*sseC))*255/500, 255)
+			a := uint8(clamp(255-(3*luma+chroma+2)>>2, 0, 255))
+			mbs[x].alpha = a
+			hist[a]++
+			sumUV += chroma
 		}
+		return sumUV
 	}
-	peak, last := 0, 0
-	for i := range 32 {
-		if sum := int(n[0][i]) + int(n[1][i]) + int(n[2][i]) + int(n[3][i]); sum > 0 {
-			peak = max(peak, sum)
-			last = i
+
+	for e.x = 0; e.x < e.mbW; e.x++ {
+		e.load()
+		var lumaAC int64
+		for ry := range 4 {
+			o := 4 * ry * stride
+			out := (*[4]int32)(e.mb.texture[4*ry:])
+			lumaAC += int64(dsp.Texture4AC(e.src[o:], out))
 		}
+		var chromaAC int64
+		var ct [4]int32
+		for ry := range 2 {
+			o := 4*ry*stride + offU
+			chromaAC += int64(dsp.Texture4AC(e.src[o:], &ct))
+		}
+		luma := min(isqrt64(uint64(max(lumaAC, 0)))*255/450, 255)
+		chroma := min(isqrt64(uint64(max(2*chromaAC, 0)))*255/350, 255)
+		a := uint8(clamp(255-(3*luma+chroma+2)>>2, 0, 255))
+		e.mb.alpha = a
+		hist[a]++
+		sumUV += chroma
 	}
-	return 2 * 255 * last / peak
+	return sumUV
 }
 
 // assignSegments clusters the alpha values with k-means.

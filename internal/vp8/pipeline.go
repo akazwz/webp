@@ -13,8 +13,8 @@ const (
 	// pipelineRows is how many rows are in the works, enough to keep all
 	// goroutines busy.
 	pipelineRows = 10
-	// reconstructStep is how many macroblocks are reconstructed between looking
-	// at the progress of the row above.
+	// reconstructStep is how many macroblocks are reconstructed between
+	// publishing progress to the row below.
 	reconstructStep = 8
 )
 
@@ -26,20 +26,181 @@ type decodedRow struct {
 	reconstructed chan struct{}
 }
 
-// decodeParallel does the same as decodeRows in four stages, which work on
-// different rows at the same time: reading modes, reading coefficients,
-// reconstruction and filtering.
-//
-// The first two read different partitions. Reconstruction is the slowest stage,
-// so several goroutines share it, each some macroblocks behind the one with the
-// row above. It touches only the samples of its row in the picture. Filtering a
-// row touches those and the last ones of the row above, both of which
-// reconstruction is done with.
+// decodeParallel decodes macroblocks across multiple goroutines. When the
+// bitstream uses multiple coefficient partitions (e.g. 4 or 8), each partition
+// worker runs fused entropy decoding + reconstruction in a lock-free wavefront
+// so arithmetic decoding itself executes in parallel across rows.
 func (d *decoder) decodeParallel() error {
+	if d.numParts > 1 && d.mbW >= 2 && par.Workers(d.numParts) > 1 {
+		return d.decodeParallelMultiPart()
+	}
+	return d.decodeParallelSinglePart()
+}
+
+func (d *decoder) decodeParallelMultiPart() error {
 	var group par.Group
 	var failed atomic.Bool
-	// try calls f unless something failed. All stages keep passing rows on
-	// after a failure, so that none gets stuck.
+	try := func(f func() bool) {
+		if failed.Load() {
+			return
+		}
+		ok := false
+		defer group.Catch()
+		defer func() {
+			if !ok {
+				failed.Store(true)
+			}
+		}()
+		ok = f()
+	}
+
+	poolSize := max(pipelineRows, d.numParts+4)
+	source := make(chan *decodedRow, poolSize)
+	filtering := make(chan *decodedRow, poolSize)
+	finished := make(chan *decodedRow, poolSize)
+	partCh := make([]chan *decodedRow, d.numParts)
+	for p := range partCh {
+		partCh[p] = make(chan *decodedRow, poolSize)
+	}
+
+	// Independent per-row context and bottom-edge buffers eliminate cross-row
+	// write contention between neighboring partition workers.
+	ctxBuf := make([]contexts, d.mbH*d.mbW)
+	rowCtx := make([][]contexts, d.mbH)
+	topBuf := make([]byte, d.mbH*32*d.mbW)
+	tops := make([]topRow, d.mbH)
+	for y := range d.mbH {
+		rowCtx[y] = ctxBuf[y*d.mbW : (y+1)*d.mbW]
+		base := y * 32 * d.mbW
+		tops[y] = topRow{
+			y: topBuf[base : base+16*d.mbW],
+			u: topBuf[base+16*d.mbW : base+24*d.mbW],
+			v: topBuf[base+24*d.mbW : base+32*d.mbW],
+		}
+	}
+
+	progress := make([]rowProgress, d.mbH)
+	for y := range progress {
+		progress[y].done.Store(-1)
+		progress[y].ch = make(chan struct{}, 1)
+	}
+
+	// Stage 1: read macroblock modes sequentially from the first partition and
+	// dispatch rows to their coefficient partition workers in strict order.
+	group.Go(func() {
+		defer func() {
+			for _, ch := range partCh {
+				close(ch)
+			}
+			close(filtering)
+		}()
+		for row := range source {
+			try(func() bool {
+				d.leftModes = [4]uint8{}
+				for x := range row.mbs {
+					d.readModes(&row.mbs[x], x)
+				}
+				return !d.r.overrun()
+			})
+			filtering <- row
+			partCh[row.y&(d.numParts-1)] <- row
+		}
+	})
+
+	// Stage 2+3 fused: one dedicated worker per coefficient partition performs
+	// entropy decoding and immediate L1-local reconstruction in a wavefront.
+	for p := range d.numParts {
+		ch := partCh[p]
+		r := &d.partitions[p]
+		group.Go(func() {
+			rec := d.newReconstructor(nil)
+			var res residual
+			for row := range ch {
+				y := row.y
+				if y > 0 {
+					rec.topIn = &tops[y-1]
+				} else {
+					rec.topIn = nil
+				}
+				rec.topOut = &tops[y]
+				try(func() bool {
+					var leftCtx contexts
+					var prevCtx []contexts
+					if y > 0 {
+						prevCtx = rowCtx[y-1]
+					}
+					curCtx := rowCtx[y]
+					prevDone := int32(-1)
+					for x := range row.mbs {
+						if y > 0 {
+							need := int32(min(x+1, d.mbW-1))
+							if prevDone < need {
+								prevDone = progress[y-1].wait(need)
+							}
+						}
+						var top contexts
+						if y > 0 {
+							top = prevCtx[x]
+						}
+						d.readCoefficientsWithCtx(r, &row.mbs[x], &res, &top, &leftCtx)
+						curCtx[x] = top
+						rec.reconstruct(&row.mbs[x], &res, x, y)
+						if x&(reconstructStep-1) == reconstructStep-1 || x == d.mbW-1 {
+							progress[y].publish(int32(x))
+						}
+					}
+					return !r.overrun()
+				})
+				progress[y].finish(int32(d.mbW))
+				row.reconstructed <- struct{}{}
+			}
+		})
+	}
+
+	// Stage 4: loop-filter completed rows in top-to-bottom order.
+	group.Go(func() {
+		defer close(finished)
+		for row := range filtering {
+			<-row.reconstructed
+			try(func() bool {
+				d.finishRow(row.mbs, row.y)
+				return true
+			})
+			finished <- row
+		}
+	})
+
+	next := min(poolSize, d.mbH)
+	for y := range next {
+		source <- &decodedRow{
+			y: y, mbs: make([]decodedMB, d.mbW),
+			reconstructed: make(chan struct{}, 1),
+		}
+	}
+	for busy := next; busy > 0; {
+		row := <-finished
+		if next == d.mbH || failed.Load() {
+			busy--
+			continue
+		}
+		row.y = next
+		next++
+		source <- row
+	}
+	close(source)
+	group.Wait()
+	if failed.Load() {
+		return errTruncated
+	}
+	return nil
+}
+
+// decodeParallelSinglePart handles single-partition frames in four stages:
+// reading modes, reading coefficients, parallel wavefront reconstruction, and
+// loop filtering.
+func (d *decoder) decodeParallelSinglePart() error {
+	var group par.Group
+	var failed atomic.Bool
 	try := func(f func() bool) {
 		if failed.Load() {
 			return
@@ -85,11 +246,10 @@ func (d *decoder) decodeParallel() error {
 			filtering <- row
 		}
 	})
-	// Each row announces the steps that the next one can take.
-	steps := (d.mbW + reconstructStep - 1) / reconstructStep
-	ready := make([]chan struct{}, d.mbH)
-	for y := range ready {
-		ready[y] = make(chan struct{}, steps)
+	progress := make([]rowProgress, d.mbH)
+	for y := range progress {
+		progress[y].done.Store(-1)
+		progress[y].ch = make(chan struct{}, 1)
 	}
 	top := newTopRow(d.mbW)
 	for range max(par.Workers(5)-2, 1) {
@@ -98,23 +258,22 @@ func (d *decoder) decodeParallel() error {
 			for row := range parsed {
 				y := row.y
 				try(func() bool {
+					prevDone := int32(-1)
 					for x := range row.mbs {
-						if y > 0 && x%reconstructStep == 0 {
-							<-ready[y-1]
+						if y > 0 {
+							need := int32(min(x+1, d.mbW-1))
+							if prevDone < need {
+								prevDone = progress[y-1].wait(need)
+							}
 						}
 						rec.reconstruct(&row.mbs[x], &row.residuals[x], x, y)
-						if x > 0 && x%reconstructStep == 0 {
-							ready[y] <- struct{}{}
+						if x&(reconstructStep-1) == reconstructStep-1 || x == d.mbW-1 {
+							progress[y].publish(int32(x))
 						}
 					}
 					return true
 				})
-				if y > 0 {
-					// After a failure, the row above may still be in the works.
-					for range ready[y-1] {
-					}
-				}
-				close(ready[y])
+				progress[y].finish(int32(d.mbW))
 				row.reconstructed <- struct{}{}
 			}
 		})
@@ -131,7 +290,6 @@ func (d *decoder) decodeParallel() error {
 		}
 	})
 
-	// Rows go round until all are done.
 	next := min(pipelineRows, d.mbH)
 	for y := range next {
 		source <- &decodedRow{

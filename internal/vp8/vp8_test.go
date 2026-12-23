@@ -1,7 +1,9 @@
 package vp8
 
 import (
+	"bytes"
 	"math/rand/v2"
+	"runtime"
 	"testing"
 )
 
@@ -59,7 +61,8 @@ func TestBoolCoder(t *testing.T) {
 
 func TestTokenProbabilities(t *testing.T) {
 	probs := coeffProbs(defaultCoeffProbs)
-	flat := slotProbs(&probs)
+	var flat [numTokenIDs]uint8
+	fillSlotProbs(&flat, &probs)
 	for typ := range probs {
 		for b := range probs[typ] {
 			for c := range probs[typ][b] {
@@ -124,6 +127,92 @@ func TestPartitionLimit(t *testing.T) {
 				t.Errorf("limit %d, effort %d: %v", limit, effort, err)
 			}
 			t.Logf("limit %d, effort %d: modes %d, partition %d", limit, effort, e.numModes, first)
+		}
+	}
+}
+
+// TestMultiPartitionDecode verifies 1-, 4- and 8-partition parallel decoding
+// against single-core decoding, and ensures truncated or corrupted 8-partition
+// bitstreams never deadlock or panic and match single-core results.
+func TestMultiPartitionDecode(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(0))
+	for _, tc := range []struct {
+		w, h      int
+		wantParts int
+	}{
+		{320, 256, 1},
+		{400, 320, 4},
+		{800, 640, 8},
+	} {
+		p := testPicture(tc.w, tc.h)
+		data, err := Encode(p, Options{Quality: 75, Effort: EffortFast})
+		if err != nil {
+			t.Fatalf("%dx%d encode: %v", tc.w, tc.h, err)
+		}
+		runtime.GOMAXPROCS(1)
+		single, err := Decode(data, nil)
+		if err != nil {
+			t.Fatalf("%dx%d single decode: %v", tc.w, tc.h, err)
+		}
+		runtime.GOMAXPROCS(8)
+		var gotY, gotU, gotV []byte
+		parallel, err := Decode(data, func(y, u, v []byte) {
+			gotY = append(gotY, y...)
+			gotU = append(gotU, u...)
+			gotV = append(gotV, v...)
+		})
+		if err != nil {
+			t.Fatalf("%dx%d parallel decode: %v", tc.w, tc.h, err)
+		}
+		if !bytes.Equal(single.Y, parallel.Y) || !bytes.Equal(single.U, parallel.U) || !bytes.Equal(single.V, parallel.V) {
+			t.Fatalf("%dx%d (%d parts): parallel decode differs from single-core", tc.w, tc.h, tc.wantParts)
+		}
+		if !bytes.Equal(gotY, parallel.Y) || !bytes.Equal(gotU, parallel.U) || !bytes.Equal(gotV, parallel.V) {
+			t.Fatalf("%dx%d (%d parts): finish callback bands differ from picture", tc.w, tc.h, tc.wantParts)
+		}
+		if tc.wantParts != 8 {
+			continue
+		}
+		// Truncation at key offsets across the 8-partition bitstream: parallel
+		// decoding must match single-core error behavior and never deadlock.
+		cuts := []int{0, 5, 10, 15, 32, len(data) - 1, len(data) - 3, len(data) - 8, len(data) - 16, len(data) - 64}
+		for k := 1; k < 20; k++ {
+			cuts = append(cuts, len(data)*k/20)
+		}
+		for _, cut := range cuts {
+			if cut < 0 || cut >= len(data) {
+				continue
+			}
+			runtime.GOMAXPROCS(1)
+			p1, err1 := Decode(data[:cut], nil)
+			runtime.GOMAXPROCS(8)
+			p8, err8 := Decode(data[:cut], nil)
+			if (err1 == nil) != (err8 == nil) {
+				t.Fatalf("8-part truncated to %d/%d: single err=%v, parallel err=%v", cut, len(data), err1, err8)
+			}
+			if cut <= len(data)-8 && err8 == nil {
+				t.Fatalf("8-part truncated to %d/%d bytes: expected error", cut, len(data))
+			}
+			if err1 == nil && (!bytes.Equal(p1.Y, p8.Y) || !bytes.Equal(p1.U, p8.U) || !bytes.Equal(p1.V, p8.V)) {
+				t.Fatalf("8-part truncated to %d/%d: single and parallel decoded differently", cut, len(data))
+			}
+		}
+		// Single-byte corruptions across partitions must match single-core.
+		r := rand.New(rand.NewPCG(42, 99))
+		for range 20 {
+			mut := bytes.Clone(data)
+			pos := 10 + r.IntN(len(mut)-10)
+			mut[pos] ^= byte(1 + r.IntN(255))
+			runtime.GOMAXPROCS(1)
+			p1, err1 := Decode(mut, nil)
+			runtime.GOMAXPROCS(8)
+			p8, err8 := Decode(mut, nil)
+			if (err1 == nil) != (err8 == nil) {
+				t.Fatalf("corrupt at %d: single err=%v, parallel err=%v", pos, err1, err8)
+			}
+			if err1 == nil && (!bytes.Equal(p1.Y, p8.Y) || !bytes.Equal(p1.U, p8.U) || !bytes.Equal(p1.V, p8.V)) {
+				t.Fatalf("corrupt at %d: single and parallel decoded differently", pos)
+			}
 		}
 	}
 }

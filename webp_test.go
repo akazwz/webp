@@ -268,7 +268,7 @@ func TestLargeImages(t *testing.T) {
 func TestReproducible(t *testing.T) {
 	t.Parallel()
 	m := testimage.WithAlpha(testimage.Photo(400, 300))
-	for i, want := range []uint32{0xd84ff391, 0x21da4636, 0x37b09f84, 0xf1edf196, 0x55ab939d, 0x00896b21} {
+	for i, want := range []uint32{0xd82f696c, 0xd3a60ff4, 0x25fec80e, 0x57ccd58b, 0xd9e20f17, 0xff697374} {
 		o := Options{Lossless: i%2 != 0, Compression: levels[i/2]}
 		if got := crc32.ChecksumIEEE(encode(t, m, &o)); got != want {
 			t.Errorf("%+v: checksum %#08x, want %#08x", o, got, want)
@@ -475,5 +475,97 @@ func TestConcurrentUse(t *testing.T) {
 			})
 		}
 		wg.Wait()
+	}
+}
+
+// TestOddAlphaAndIcons exercises odd dimensions, translucent edges,
+// premultiplied RGBA / sub-images, fully transparent frames, and small
+// low-color icons against dwebp.
+func TestOddAlphaAndIcons(t *testing.T) {
+	t.Parallel()
+	dwebp := referenceTool(t, "dwebp")
+	tmp := t.TempDir()
+
+	// Odd and extreme dimensions with mixed transparency including odd edges.
+	for _, s := range [][2]int{{1, 1}, {1, 17}, {17, 1}, {3, 3}, {37, 29}, {101, 75}} {
+		w, h := s[0], s[1]
+		mixed := image.NewNRGBA(image.Rect(0, 0, w, h))
+		fullTrans := image.NewNRGBA(image.Rect(0, 0, w, h))
+		premul := image.NewRGBA(image.Rect(0, 0, w+4, h+4))
+		for y := range h {
+			for x := range w {
+				a := uint8(255)
+				if (x+y)%3 == 0 {
+					a = 0
+				} else if x == w-1 || y == h-1 || (x*y)%5 == 1 {
+					a = uint8(1 + (x*37+y*53)%254)
+				}
+				c := color.NRGBA{uint8(x*19 + 13), uint8(y*23 + 7), uint8((x + y) * 11), a}
+				mixed.SetNRGBA(x, y, c)
+				fullTrans.SetNRGBA(x, y, color.NRGBA{uint8(x), uint8(y), 128, 0})
+				premul.Set(x+2, y+3, c)
+			}
+		}
+		sub := premul.SubImage(image.Rect(2, 3, 2+w, 3+h))
+		cases := []struct {
+			name string
+			img  image.Image
+		}{
+			{"mixed", mixed},
+			{"transparent", fullTrans},
+			{"rgba-sub", sub},
+		}
+		for _, tc := range cases {
+			for _, o := range []Options{
+				{Compression: BestSpeed},
+				{},
+				{Lossless: true, Compression: BestSpeed},
+				{Lossless: true},
+			} {
+				data := encode(t, tc.img, &o)
+				got := decode(t, data)
+				if got.Bounds().Size() != image.Pt(w, h) {
+					t.Fatalf("%s %dx%d %+v: size %v", tc.name, w, h, o, got.Bounds())
+				}
+				if o.Lossless && tc.name == "mixed" {
+					if !bytes.Equal(got.(*image.NRGBA).Pix, mixed.Pix) {
+						t.Fatalf("%s %dx%d %+v: lossless pixels differ", tc.name, w, h, o)
+					}
+				}
+				if ok, err := compareWithDwebp(dwebp, tmp, data); !ok || err != nil {
+					t.Fatalf("%s %dx%d %+v: dwebp mismatch: ok=%v err=%v", tc.name, w, h, o, ok, err)
+				}
+			}
+		}
+	}
+
+	// Small low-color icons hitting the indexed fast path.
+	for _, ic := range []struct {
+		size, colors int
+	}{{16, 4}, {32, 16}, {64, 48}, {128, 64}} {
+		m := image.NewNRGBA(image.Rect(0, 0, ic.size, ic.size))
+		for y := range ic.size {
+			for x := range ic.size {
+				k := (x/4 + y/4*3 + (x^y)/8) % ic.colors
+				a := uint8(255)
+				if k == 0 {
+					a = 0
+				} else if k == 1 {
+					a = 128
+				}
+				m.SetNRGBA(x, y, color.NRGBA{uint8(k * 37), uint8(k * 73), uint8(k * 113), a})
+			}
+		}
+		for _, level := range levels {
+			o := Options{Lossless: true, Compression: level}
+			data := encode(t, m, &o)
+			got := decode(t, data).(*image.NRGBA)
+			if !bytes.Equal(got.Pix, m.Pix) {
+				t.Fatalf("icon %dx%d (%d colors) level %d: lossless pixels differ", ic.size, ic.size, ic.colors, level)
+			}
+			if ok, err := compareWithDwebp(dwebp, tmp, data); !ok || err != nil {
+				t.Fatalf("icon %dx%d (%d colors) level %d: dwebp mismatch: ok=%v err=%v", ic.size, ic.size, ic.colors, level, ok, err)
+			}
+		}
 	}
 }

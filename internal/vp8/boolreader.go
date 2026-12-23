@@ -5,51 +5,33 @@ import (
 	"math/bits"
 )
 
-// normTable has, for each width of the interval, the shift that makes it at least
-// 128 in the upper byte, and the resulting width in the lower one.
-var normTable = func() (t [256]uint16) {
-	for size := 1; size < 256; size++ {
-		shift := bits.LeadingZeros8(uint8(size))
-		t[size] = uint16(shift<<8 | size<<shift)
-	}
-	return
-}()
-
-// normalize returns the width of the interval after a shift, and the shift.
-func normalize(size uint32) (uint32, int) {
-	e := normTable[uint8(size)]
-	return uint32(e & 255), int(e >> 8 & 7)
-}
-
 // A boolReader decodes what a boolWriter wrote. Beyond the data it reads
-// zeros.
+// zeros. Value is right-aligned so the current 8-bit window is value >> n,
+// avoiding shifting value on every bit.
 type boolReader struct {
 	data  []byte
 	pos   int
-	value uint64 // the bits that follow, starting at bit 63
-	n     int    // valid bits in value beyond the leading eight; may be negative
-	size  uint32 // width of the interval, 128 to 255
+	value uint64 // right-aligned valid bits; current window is value >> n
+	n     int    // valid bits in value below the leading eight; may be negative
+	rng   uint32 // width of the interval minus one, 127 to 254
 	last  int    // bits that the latest symbol took
 }
 
 func newBoolReader(data []byte) boolReader {
-	return boolReader{data: data, size: 255, n: -8}
+	return boolReader{data: data, rng: 254, n: -8}
 }
 
 func (r *boolReader) fill() {
 	if r.pos+8 <= len(r.data) {
-		// Load whole bytes behind the valid ones.
-		r.value |= binary.BigEndian.Uint64(r.data[r.pos:]) >> uint(r.n+8)
-		k := (56 - r.n) >> 3
-		r.pos += k
-		r.n += 8 * k
-		// Drop the bits of the partial byte.
-		r.value &^= 1<<uint(56-r.n) - 1
+		r.value = r.value<<56 | binary.BigEndian.Uint64(r.data[r.pos:])>>8
+		r.pos += 7
+		r.n += 56
 		return
 	}
 	for ; r.n <= 48; r.n += 8 {
+		r.value <<= 8
 		if r.pos < len(r.data) {
-			r.value |= uint64(r.data[r.pos]) << uint(48-r.n)
+			r.value |= uint64(r.data[r.pos])
 		}
 		r.pos++
 	}
@@ -59,18 +41,18 @@ func (r *boolReader) get(prob uint8) bool {
 	if r.n < 0 {
 		r.fill()
 	}
-	split := 1 + (r.size-1)*uint32(prob)>>8
-	top := uint64(split) << 56
-	bit := r.value >= top
+	av := uint(r.n) & 63
+	split := (r.rng * uint32(prob)) >> 8
+	bit := uint32(r.value>>av) > split
+	var s uint32
 	if bit {
-		r.value -= top
-		r.size -= split
+		r.value -= uint64(split+1) << av
+		s = r.rng - split
 	} else {
-		r.size = split
+		s = split + 1
 	}
-	var shift int
-	r.size, shift = normalize(r.size)
-	r.value <<= uint(shift)
+	shift := bits.LeadingZeros32(s) - 24
+	r.rng = s<<(uint(shift)&7) - 1
 	r.n -= shift
 	r.last = shift
 	return bit

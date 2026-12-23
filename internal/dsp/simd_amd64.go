@@ -98,3 +98,173 @@ func nonZeroMask(lo, hi archsimd.Int16x8) uint16 {
 	l, h := lo.SaturateToInt8().ToBits(), hi.SaturateToInt8().ToBits()
 	return ^joinHalves(l, h).Equal(zero).ToBits()
 }
+
+type blockNZ = uint16
+
+type nzState struct{}
+
+func newNZState() nzState { return nzState{} }
+
+func (nzState) block(lo, hi archsimd.Int16x8) blockNZ { return nonZeroMask(lo, hi) }
+
+func packNZ2(m0, m1 blockNZ) uint32 { return uint32(m0) | uint32(m1)<<16 }
+
+func packNZ4(m0, m1, m2, m3 blockNZ) uint64 {
+	return uint64(m0) | uint64(m1)<<16 | uint64(m2)<<32 | uint64(m3)<<48
+}
+
+func nonZeroMask256SIMD(counts *[256]uint32, mask *[4]uint64) {
+	var zero32 archsimd.Int32x4
+	var zero8 archsimd.Uint8x16
+	for w := range 4 {
+		base := w * 64
+		var bits64 uint64
+		for g := range 4 {
+			p := counts[base+g*16:]
+			m0 := archsimd.LoadUint32x4Array((*[4]uint32)(p[0:4])).BitsToInt32().Equal(zero32).ToInt32x4()
+			m1 := archsimd.LoadUint32x4Array((*[4]uint32)(p[4:8])).BitsToInt32().Equal(zero32).ToInt32x4()
+			m2 := archsimd.LoadUint32x4Array((*[4]uint32)(p[8:12])).BitsToInt32().Equal(zero32).ToInt32x4()
+			m3 := archsimd.LoadUint32x4Array((*[4]uint32)(p[12:16])).BitsToInt32().Equal(zero32).ToInt32x4()
+			p01 := m0.ConcatSaturateToInt16(m1).SaturateToInt8().ToBits()
+			p23 := m2.ConcatSaturateToInt16(m3).SaturateToInt8().ToBits()
+			bits64 |= uint64(joinHalves(p01, p23).Equal(zero8).ToBits()) << (16 * g)
+		}
+		mask[w] = bits64
+	}
+}
+
+// 256-bit AVX2 kernels for amd64.
+
+func sse4SIMD(a, b []byte, out *[4]int32) {
+	a, b = a[:groupLen], b[:groupLen]
+	var zero archsimd.Uint8x32
+	var sum archsimd.Int32x8
+	for y := 0; y < 4; y++ {
+		p := zero.SetLo(load16(a[y*Stride:])).ExtendToUint16()
+		q := zero.SetLo(load16(b[y*Stride:])).ExtendToUint16()
+		d := p.Sub(q).BitsToInt16()
+		sum = sum.Add(d.DotProductPairs(d))
+	}
+	sum.Lo().ConcatAddPairs(sum.Hi()).StoreArray(out)
+}
+
+func bins4SIMD(c *[4]Block) {
+	limit := archsimd.BroadcastUint16x16(31)
+	for b := range c {
+		p := (*[16]int16)(&c[b])
+		archsimd.LoadInt16x16Array(p).Abs().ShiftAllRight(3).Min(limit).BitsToInt16().StoreArray(p)
+	}
+}
+
+func subtractScaledSIMD(out, v, a, b []int16, ma, mb int8) {
+	v, a = v[:len(out)], a[:len(out)]
+	if mb == 0 {
+		ka256 := archsimd.BroadcastInt16x16(int16(ma))
+		i := 0
+		for ; i+16 <= len(out); i += 16 {
+			x := archsimd.LoadInt16x16Array((*[16]int16)(a[i:])).Mul(ka256).ShiftAllRight(5)
+			archsimd.LoadInt16x16Array((*[16]int16)(v[i:])).Sub(x).StoreArray((*[16]int16)(out[i:]))
+		}
+		if i+8 <= len(out) {
+			ka := archsimd.BroadcastInt16x8(int16(ma))
+			x := archsimd.LoadInt16x8Array((*[8]int16)(a[i:])).Mul(ka).ShiftAllRight(5)
+			archsimd.LoadInt16x8Array((*[8]int16)(v[i:])).Sub(x).StoreArray((*[8]int16)(out[i:]))
+		}
+		return
+	}
+	b = b[:len(out)]
+	ka256, kb256 := archsimd.BroadcastInt16x16(int16(ma)), archsimd.BroadcastInt16x16(int16(mb))
+	i := 0
+	for ; i+16 <= len(out); i += 16 {
+		x := archsimd.LoadInt16x16Array((*[16]int16)(a[i:])).Mul(ka256).ShiftAllRight(5)
+		y := archsimd.LoadInt16x16Array((*[16]int16)(b[i:])).Mul(kb256).ShiftAllRight(5)
+		archsimd.LoadInt16x16Array((*[16]int16)(v[i:])).Sub(x).Sub(y).StoreArray((*[16]int16)(out[i:]))
+	}
+	if i+8 <= len(out) {
+		ka, kb := archsimd.BroadcastInt16x8(int16(ma)), archsimd.BroadcastInt16x8(int16(mb))
+		x := archsimd.LoadInt16x8Array((*[8]int16)(a[i:])).Mul(ka).ShiftAllRight(5)
+		y := archsimd.LoadInt16x8Array((*[8]int16)(b[i:])).Mul(kb).ShiftAllRight(5)
+		archsimd.LoadInt16x8Array((*[8]int16)(v[i:])).Sub(x).Sub(y).StoreArray((*[8]int16)(out[i:]))
+	}
+}
+
+var shuffles256 = struct{ green, swapRedBlue [32]uint8 }{
+	green: [32]uint8{
+		1, 255, 1, 255, 5, 255, 5, 255, 9, 255, 9, 255, 13, 255, 13, 255,
+		1, 255, 1, 255, 5, 255, 5, 255, 9, 255, 9, 255, 13, 255, 13, 255,
+	},
+	swapRedBlue: [32]uint8{
+		2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+		2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15,
+	},
+}
+
+func addGreenSIMD(pix []uint32) int {
+	green32 := archsimd.LoadUint8x32Array(&shuffles256.green).BitsToInt8()
+	i := 0
+	for ; i+8 <= len(pix); i += 8 {
+		q := (*[8]uint32)(pix[i:])
+		v := archsimd.LoadUint32x8Array(q).ReshapeToUint8s()
+		v.Add(v.LookupModOrZeroGrouped(green32)).ReshapeToUint32s().StoreArray(q)
+	}
+	if i+4 <= len(pix) {
+		green := archsimd.LoadUint8x16Array(&shuffles.green)
+		v := loadPixels(pix[i:])
+		v.Add(lookup(v, green)).ReshapeToUint32s().StoreArray((*[4]uint32)(pix[i:]))
+		i += 4
+	}
+	return i
+}
+
+func subtractGreenSIMD(pix []uint32) int {
+	green32 := archsimd.LoadUint8x32Array(&shuffles256.green).BitsToInt8()
+	i := 0
+	for ; i+8 <= len(pix); i += 8 {
+		q := (*[8]uint32)(pix[i:])
+		v := archsimd.LoadUint32x8Array(q).ReshapeToUint8s()
+		v.Sub(v.LookupModOrZeroGrouped(green32)).ReshapeToUint32s().StoreArray(q)
+	}
+	if i+4 <= len(pix) {
+		green := archsimd.LoadUint8x16Array(&shuffles.green)
+		v := loadPixels(pix[i:])
+		v.Sub(lookup(v, green)).ReshapeToUint32s().StoreArray((*[4]uint32)(pix[i:]))
+		i += 4
+	}
+	return i
+}
+
+func storeRGBASIMD(dst []byte, pix []uint32) int {
+	idx32 := archsimd.LoadUint8x32Array(&shuffles256.swapRedBlue).BitsToInt8()
+	i := 0
+	for ; i+8 <= len(pix); i += 8 {
+		v := archsimd.LoadUint32x8Array((*[8]uint32)(pix[i:])).ReshapeToUint8s()
+		v.LookupModOrZeroGrouped(idx32).StoreArray((*[32]byte)(dst[4*i:]))
+	}
+	if i+4 <= len(pix) {
+		idx := archsimd.LoadUint8x16Array(&swapRedBlue)
+		lookup(loadPixels(pix[i:]), idx).StoreArray((*[16]byte)(dst[4*i:]))
+		i += 4
+	}
+	return i
+}
+
+func loadRGBASIMD(dst []uint32, src []byte) (int, bool) {
+	idx32 := archsimd.LoadUint8x32Array(&shuffles256.swapRedBlue).BitsToInt8()
+	alpha32 := archsimd.BroadcastUint8x32(0xff)
+	i := 0
+	for ; i+8 <= len(dst); i += 8 {
+		v := archsimd.LoadUint8x32Array((*[32]byte)(src[4*i:]))
+		alpha32 = alpha32.And(v)
+		v.LookupModOrZeroGrouped(idx32).ReshapeToUint32s().StoreArray((*[8]uint32)(dst[i:]))
+	}
+	alpha16 := alpha32.Lo().And(alpha32.Hi())
+	if i+4 <= len(dst) {
+		idx := archsimd.LoadUint8x16Array(&swapRedBlue)
+		v := load16(src[4*i:])
+		alpha16 = alpha16.And(v)
+		lookup(v, idx).ReshapeToUint32s().StoreArray((*[4]uint32)(dst[i:]))
+		i += 4
+	}
+	opaque := alpha16.Or(archsimd.BroadcastUint32x4(0x00ffffff).ReshapeToUint8s()).Equal(archsimd.BroadcastUint8x16(0xff)).Not().None()
+	return i, opaque
+}

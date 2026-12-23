@@ -182,46 +182,104 @@ type decoder struct {
 type group struct {
 	green, red, blue, alpha, dist codeTable
 	// If red, blue and alpha have just one value, literal holds them.
-	fixed   bool
-	literal uint32
-	// If the codes of a pixel take few bits in total, packed has whole pixels.
-	usePacked bool
-	packed    [1 << packedBits]packedCode
+	fixed      bool
+	literal    uint32
+	fixedAlpha bool
+	alphaBits  uint32
+	// packed accelerates decoding of the next packedBits bits for every group.
+	packed []packedCode
 }
 
-// A packedCode is a pixel, or a green symbol that is not a literal.
+const (
+	packPixel     uint8 = iota // complete literal pixel (G+R+B+A <= packedBits); value = ARGB
+	packCache                  // color-cache index (<= packedBits); value = cache slot
+	packGR                     // literal G+R (<= packedBits); value = red<<16 | green<<8
+	packGreenOnly              // literal green (<= packedBits); value = green<<8
+	packLength                 // LZ77 length symbol (<= packedBits); value = sym
+	packLongGreen              // green code longer than packedBits; value holds root entry
+)
+
+// A packedCode holds the decoded outcome for a packedBits-wide bit prefix.
 type packedCode struct {
-	value   uint32
-	length  uint8
-	literal bool
+	value  uint32
+	length uint8
+	kind   uint8
 }
 
-const packedBits = 6
-
-// prepare sets the fields that speed up decoding.
-func (g *group) prepare(sub []uint32) {
+// prepare builds the packed lookup table of width pBits (9 or 10) into dst
+// for fast single-lookup decoding of whole pixels, cache hits, G+R pairs, and lengths.
+func (g *group) prepare(sub []uint32, pBits int, dst []packedCode) {
 	others := g.red.longest + g.blue.longest + g.alpha.longest
+	if g.alpha.longest == 0 {
+		g.fixedAlpha = true
+		g.alphaBits = (g.alpha.root[0] >> 8) << 24
+	}
 	if others == 0 {
 		g.fixed = true
 		g.literal = g.alpha.root[0]>>8<<24 | g.red.root[0]>>8<<16 | g.blue.root[0]>>8
 	}
-	if g.green.longest+others > packedBits {
-		return
-	}
-	g.usePacked = true
-	for i := range g.packed {
-		bits := uint64(i)
-		s, n := g.green.next(bits, sub)
-		if s >= numLiterals {
-			g.packed[i] = packedCode{s, uint8(n), false}
+	size := 1 << pBits
+	g.packed = dst[:size]
+	const rootMask = 1<<rootBits - 1
+	for i := range size {
+		ge := g.green.root[i&rootMask]
+		var s uint32
+		var ng int
+		if ge&subTable != 0 {
+			se := sub[uint64(ge>>8)+uint64(i>>rootBits)&(1<<(ge&15)-1)]
+			ng = rootBits + int(se&15)
+			if ng > pBits {
+				g.packed[i] = packedCode{value: ge, kind: packLongGreen}
+				continue
+			}
+			s = se >> 8
+		} else {
+			s = ge >> 8
+			ng = int(ge & 15)
+		}
+		if s >= numLiterals+numLengthCodes {
+			g.packed[i] = packedCode{value: s - numLiterals - numLengthCodes, length: uint8(ng), kind: packCache}
 			continue
 		}
-		red, k := g.red.next(bits>>n, sub)
-		n += k
-		blue, k := g.blue.next(bits>>n, sub)
-		n += k
-		alpha, k := g.alpha.next(bits>>n, sub)
-		g.packed[i] = packedCode{alpha<<24 | red<<16 | s<<8 | blue, uint8(n + k), true}
+		if s >= numLiterals {
+			g.packed[i] = packedCode{value: s - numLiterals, length: uint8(ng), kind: packLength}
+			continue
+		}
+		if g.fixed {
+			g.packed[i] = packedCode{value: g.literal | s<<8, length: uint8(ng), kind: packPixel}
+			continue
+		}
+		rem := uint32(i) >> uint(ng)
+		re := g.red.root[rem&rootMask]
+		if re&subTable == 0 {
+			nr := int(re & 15)
+			if ng+nr <= pBits {
+				gr := (re>>8)<<16 | s<<8
+				rem >>= uint(nr)
+				be := g.blue.root[rem&rootMask]
+				if be&subTable == 0 {
+					nb := int(be & 15)
+					if ng+nr+nb <= pBits {
+						if g.fixedAlpha {
+							g.packed[i] = packedCode{value: g.alphaBits | gr | (be >> 8), length: uint8(ng + nr + nb), kind: packPixel}
+							continue
+						}
+						rem >>= uint(nb)
+						ae := g.alpha.root[rem&rootMask]
+						if ae&subTable == 0 {
+							na := int(ae & 15)
+							if ng+nr+nb+na <= pBits {
+								g.packed[i] = packedCode{value: (ae>>8)<<24 | gr | (be >> 8), length: uint8(ng + nr + nb + na), kind: packPixel}
+								continue
+							}
+						}
+					}
+				}
+				g.packed[i] = packedCode{value: gr, length: uint8(ng + nr), kind: packGR}
+				continue
+			}
+		}
+		g.packed[i] = packedCode{value: s << 8, length: uint8(ng), kind: packGreenOnly}
 	}
 }
 
@@ -255,11 +313,36 @@ func (d *decoder) image(width, height int, isMain bool) ([]uint32, error) {
 		}
 	}
 
+	numUsed := 1
+	if used != nil {
+		numUsed = 0
+		for _, u := range used {
+			if u {
+				numUsed++
+			}
+		}
+	}
+	pBits := rootBits
+	if isMain && width*height >= 4096 && numUsed <= 128 {
+		pBits = 10
+	}
+
 	d.sub = d.sub[:0]
 	groups := make([]*group, numGroups)
+	groupArena := make([]group, numUsed)
+	packedSize := 1 << pBits
+	packedArena := make([]packedCode, numUsed*packedSize)
+	var scratchGroup group
+	nextGroup := 0
 	lengths := make([]uint8, numLiterals+numLengthCodes+1<<maxCacheBits)
 	for i := range groups {
-		g := new(group)
+		var g *group
+		if used != nil && !used[i] {
+			scratchGroup = group{}
+			g = &scratchGroup
+		} else {
+			g = &groupArena[nextGroup]
+		}
 		n := numLiterals + numLengthCodes
 		if cacheBits > 0 {
 			n += 1 << cacheBits
@@ -275,8 +358,9 @@ func (d *decoder) image(width, height int, isMain bool) ([]uint32, error) {
 		if used != nil && !used[i] {
 			continue
 		}
-		g.prepare(d.sub)
+		g.prepare(d.sub, pBits, packedArena[nextGroup*packedSize:(nextGroup+1)*packedSize])
 		groups[i] = g
+		nextGroup++
 	}
 	if d.r.overrun() {
 		return nil, errTruncated
@@ -292,17 +376,31 @@ func (d *decoder) image(width, height int, isMain bool) ([]uint32, error) {
 	if !isMain {
 		progress = nil
 	}
-	if err := d.pixels(pix, width, cacheBits, regionBits, regions, groups, progress); err != nil {
+	if err := d.pixels(pix, width, cacheBits, regionBits, pBits, regions, groups, progress); err != nil {
 		return nil, err
 	}
 	return pix, nil
 }
 
-func (d *decoder) pixels(pix []uint32, width, cacheBits, regionBits int, regions []uint32, groups []*group, progress func([]uint32, int)) error {
-	var cache []uint32
+func (d *decoder) pixels(pix []uint32, width, cacheBits, regionBits, pBits int, regions []uint32, groups []*group, progress func([]uint32, int)) error {
 	if cacheBits > 0 {
-		cache = make([]uint32, 1<<cacheBits)
+		return d.pixelsWithCache(pix, width, cacheBits, regionBits, pBits, regions, groups, progress)
 	}
+	return d.pixelsNoCache(pix, width, regionBits, pBits, regions, groups, progress)
+}
+
+//go:noinline
+func fillSlow(data []byte, pos int, bits uint64, n uint) (int, uint64, uint) {
+	for ; n < 56; n += 8 {
+		if pos < len(data) {
+			bits |= uint64(data[pos]) << n
+		}
+		pos++
+	}
+	return pos, bits, n
+}
+
+func (d *decoder) pixelsNoCache(pix []uint32, width, regionBits, pBits int, regions []uint32, groups []*group, progress func([]uint32, int)) error {
 	g := groups[0]
 	regionSize := width
 	if regions != nil {
@@ -310,110 +408,457 @@ func (d *decoder) pixels(pix []uint32, width, cacheBits, regionBits int, regions
 	}
 	regionsPerRow := tiles(width, regionBits)
 
-	// The state of the reader lives in local variables, which is much faster.
 	data, pos, bits, n := d.r.data, d.r.pos, d.r.bits, d.r.n
 	sub := d.sub
+	dataLen := len(data)
 	x, y := 0, 0
+	packedMask := uint64(1)<<uint(pBits) - 1
 	for i := 0; i < len(pix); {
-		// Continue up to where the region or the row ends.
 		if regions != nil {
 			g = groups[regions[y>>regionBits*regionsPerRow+x>>regionBits]]
 		}
+		packed := g.packed
 		start := i
-		end := i + min(regionSize-x&(regionSize-1), width-x)
-		if regions == nil {
-			end = i + width - x
+		end := i + width - x
+		if regions != nil {
+			end = i + min(regionSize-x&(regionSize-1), width-x)
 		}
 		for i < end {
-			if pos+8 <= len(data) {
-				bits |= binary.LittleEndian.Uint64(data[pos:]) << (n & 63)
-				pos += int(63-n) >> 3
-				n |= 56
-			} else {
-				d.r.pos, d.r.bits, d.r.n = pos, bits, n
-				d.r.fill()
-				pos, bits, n = d.r.pos, d.r.bits, d.r.n
+			if n < 26 {
+				if pos+8 <= dataLen {
+					bits |= binary.LittleEndian.Uint64(data[pos:]) << (n & 63)
+					pos += int(63-n) >> 3
+					n |= 56
+				} else {
+					pos, bits, n = fillSlow(data, pos, bits, n)
+				}
 			}
 
-			var s uint32
-			var k uint
-			if g.usePacked {
-				c := &g.packed[bits&(1<<packedBits-1)]
+			c := packed[bits&packedMask]
+			if c.kind == packPixel {
 				bits >>= c.length & 63
 				n -= uint(c.length)
-				if c.literal {
-					pix[i] = c.value
-					if cache != nil {
-						cache[cacheIndex(c.value, cacheBits)&uint32(len(cache)-1)] = c.value
-					}
+				pix[i] = c.value
+				i++
+				continue
+			}
+
+			var sym uint32
+			switch c.kind {
+			case packGR:
+				bits >>= c.length & 63
+				n -= uint(c.length)
+				blue, k := g.blue.next(bits, sub)
+				bits >>= k & 63
+				n -= k
+				if g.fixedAlpha {
+					pix[i] = g.alphaBits | c.value | blue
 					i++
 					continue
 				}
-				s = c.value
-			} else {
-				s, k = g.green.next(bits, sub)
+				if n < maxCodeLength {
+					if pos+8 <= dataLen {
+						bits |= binary.LittleEndian.Uint64(data[pos:]) << (n & 63)
+						pos += int(63-n) >> 3
+						n |= 56
+					} else {
+						pos, bits, n = fillSlow(data, pos, bits, n)
+					}
+				}
+				alpha, k := g.alpha.next(bits, sub)
+				bits >>= k & 63
+				n -= k
+				pix[i] = alpha<<24 | c.value | blue
+				i++
+				continue
+			case packGreenOnly:
+				bits >>= c.length & 63
+				n -= uint(c.length)
+				if n < 30 {
+					if pos+8 <= dataLen {
+						bits |= binary.LittleEndian.Uint64(data[pos:]) << (n & 63)
+						pos += int(63-n) >> 3
+						n |= 56
+					} else {
+						pos, bits, n = fillSlow(data, pos, bits, n)
+					}
+				}
+				red, k := g.red.next(bits, sub)
+				bits >>= k & 63
+				n -= k
+				blue, k := g.blue.next(bits, sub)
+				bits >>= k & 63
+				n -= k
+				if g.fixedAlpha {
+					pix[i] = g.alphaBits | red<<16 | c.value | blue
+					i++
+					continue
+				}
+				if n < maxCodeLength {
+					if pos+8 <= dataLen {
+						bits |= binary.LittleEndian.Uint64(data[pos:]) << (n & 63)
+						pos += int(63-n) >> 3
+						n |= 56
+					} else {
+						pos, bits, n = fillSlow(data, pos, bits, n)
+					}
+				}
+				alpha, k := g.alpha.next(bits, sub)
+				bits >>= k & 63
+				n -= k
+				pix[i] = alpha<<24 | red<<16 | c.value | blue
+				i++
+				continue
+			case packLength:
+				bits >>= c.length & 63
+				n -= uint(c.length)
+				sym = c.value
+			default: // packLongGreen
+				s, k := nextLong(bits, sub, c.value)
 				bits >>= k & 63
 				n -= k
 				if s < numLiterals {
 					if g.fixed {
-						p := g.literal | s<<8
-						pix[i] = p
-						if cache != nil {
-							cache[cacheIndex(p, cacheBits)&uint32(len(cache)-1)] = p
-						}
+						pix[i] = g.literal | s<<8
 						i++
 						continue
 					}
-					// All four codes take up to 60 bits.
+					if n < 30 {
+						if pos+8 <= dataLen {
+							bits |= binary.LittleEndian.Uint64(data[pos:]) << (n & 63)
+							pos += int(63-n) >> 3
+							n |= 56
+						} else {
+							pos, bits, n = fillSlow(data, pos, bits, n)
+						}
+					}
 					red, k := g.red.next(bits, sub)
 					bits >>= k & 63
 					n -= k
 					blue, k := g.blue.next(bits, sub)
 					bits >>= k & 63
 					n -= k
+					if g.fixedAlpha {
+						pix[i] = g.alphaBits | red<<16 | s<<8 | blue
+						i++
+						continue
+					}
 					if n < maxCodeLength {
-						d.r.pos, d.r.bits, d.r.n = pos, bits, n
-						d.r.fill()
-						pos, bits, n = d.r.pos, d.r.bits, d.r.n
+						if pos+8 <= dataLen {
+							bits |= binary.LittleEndian.Uint64(data[pos:]) << (n & 63)
+							pos += int(63-n) >> 3
+							n |= 56
+						} else {
+							pos, bits, n = fillSlow(data, pos, bits, n)
+						}
 					}
 					alpha, k := g.alpha.next(bits, sub)
 					bits >>= k & 63
 					n -= k
-					p := alpha<<24 | red<<16 | s<<8 | blue
-					pix[i] = p
-					if cache != nil {
-						cache[cacheIndex(p, cacheBits)&uint32(len(cache)-1)] = p
-					}
+					pix[i] = alpha<<24 | red<<16 | s<<8 | blue
 					i++
 					continue
 				}
+				sym = s - numLiterals
 			}
 
-			if s >= numLiterals+numLengthCodes {
-				p := cache[s-numLiterals-numLengthCodes]
+			// LZ77 back-reference.
+			length := int(sym) + 1
+			if sym >= 4 {
+				extra := uint(sym-2) >> 1
+				length = int(2+sym&1)<<extra + int(bits&(1<<extra-1)) + 1
+				bits >>= extra & 63
+				n -= extra
+			}
+			if n < maxCodeLength+18 {
+				if pos+8 <= dataLen {
+					bits |= binary.LittleEndian.Uint64(data[pos:]) << (n & 63)
+					pos += int(63-n) >> 3
+					n |= 56
+				} else {
+					pos, bits, n = fillSlow(data, pos, bits, n)
+				}
+			}
+			dsym, dk := g.dist.next(bits, sub)
+			bits >>= dk & 63
+			n -= dk
+			dcode := int(dsym) + 1
+			if dsym >= 4 {
+				extra := uint(dsym-2) >> 1
+				dcode = int(2+dsym&1)<<extra + int(bits&(1<<extra-1)) + 1
+				bits >>= extra & 63
+				n -= extra
+			}
+			dist := distanceFromCode(dcode, width)
+			if dist > i || length > len(pix)-i || pos-int(n>>3) > dataLen {
+				return errFormat
+			}
+			if dist == 1 {
+				p := pix[i-1]
+				dst := pix[i : i+length]
+				for k := range dst {
+					dst[k] = p
+				}
+			} else {
+				copyPixels(pix[i-dist:i+length], dist)
+			}
+			i += length
+		}
+		x += i - start
+		if x >= width {
+			y += x / width
+			x %= width
+			if pos-int(n>>3) > dataLen {
+				return errTruncated
+			}
+			if progress != nil {
+				progress(pix, y)
+			}
+		}
+	}
+	d.r.pos, d.r.bits, d.r.n = pos, bits, n
+	if d.r.overrun() {
+		return errTruncated
+	}
+	return nil
+}
+
+func (d *decoder) pixelsWithCache(pix []uint32, width, cacheBits, regionBits, pBits int, regions []uint32, groups []*group, progress func([]uint32, int)) error {
+	var cache [1 << maxCacheBits]uint32
+	const cacheBufMask = 1<<maxCacheBits - 1
+	cacheShift := uint(32-cacheBits) & 31
+	g := groups[0]
+	regionSize := width
+	if regions != nil {
+		regionSize = 1 << regionBits
+	}
+	regionsPerRow := tiles(width, regionBits)
+
+	data, pos, bits, n := d.r.data, d.r.pos, d.r.bits, d.r.n
+	sub := d.sub
+	dataLen := len(data)
+	x, y := 0, 0
+	packedMask := uint64(1)<<uint(pBits) - 1
+	for i := 0; i < len(pix); {
+		if regions != nil {
+			g = groups[regions[y>>regionBits*regionsPerRow+x>>regionBits]]
+		}
+		packed := g.packed
+		start := i
+		end := i + width - x
+		if regions != nil {
+			end = i + min(regionSize-x&(regionSize-1), width-x)
+		}
+		for i < end {
+			if n < 26 {
+				if pos+8 <= dataLen {
+					bits |= binary.LittleEndian.Uint64(data[pos:]) << (n & 63)
+					pos += int(63-n) >> 3
+					n |= 56
+				} else {
+					pos, bits, n = fillSlow(data, pos, bits, n)
+				}
+			}
+
+			c := packed[bits&packedMask]
+			if c.kind == packPixel {
+				bits >>= c.length & 63
+				n -= uint(c.length)
+				p := c.value
 				pix[i] = p
-				// This matters only for zeros from where nothing was stored.
-				cache[cacheIndex(p, cacheBits)&uint32(len(cache)-1)] = p
+				cache[(p*cacheMul>>cacheShift)&cacheBufMask] = p
+				i++
+				continue
+			}
+			if c.kind == packCache {
+				bits >>= c.length & 63
+				n -= uint(c.length)
+				p := cache[c.value&cacheBufMask]
+				if p == 0 {
+					cache[0] = 0
+				}
+				pix[i] = p
 				i++
 				continue
 			}
 
-			d.r.pos, d.r.bits, d.r.n = pos, bits, n
-			length := readPrefixed(&d.r, s-numLiterals)
-			d.r.fill()
-			dist := distanceFromCode(readPrefixed(&d.r, g.dist.read(&d.r, sub)), width)
-			if dist > i || length > len(pix)-i || d.r.overrun() {
+			var sym uint32
+			switch c.kind {
+			case packGR:
+				bits >>= c.length & 63
+				n -= uint(c.length)
+				blue, k := g.blue.next(bits, sub)
+				bits >>= k & 63
+				n -= k
+				var p uint32
+				if g.fixedAlpha {
+					p = g.alphaBits | c.value | blue
+				} else {
+					if n < maxCodeLength {
+						if pos+8 <= dataLen {
+							bits |= binary.LittleEndian.Uint64(data[pos:]) << (n & 63)
+							pos += int(63-n) >> 3
+							n |= 56
+						} else {
+							pos, bits, n = fillSlow(data, pos, bits, n)
+						}
+					}
+					alpha, k := g.alpha.next(bits, sub)
+					bits >>= k & 63
+					n -= k
+					p = alpha<<24 | c.value | blue
+				}
+				pix[i] = p
+				cache[(p*cacheMul>>cacheShift)&cacheBufMask] = p
+				i++
+				continue
+			case packGreenOnly:
+				bits >>= c.length & 63
+				n -= uint(c.length)
+				if n < 30 {
+					if pos+8 <= dataLen {
+						bits |= binary.LittleEndian.Uint64(data[pos:]) << (n & 63)
+						pos += int(63-n) >> 3
+						n |= 56
+					} else {
+						pos, bits, n = fillSlow(data, pos, bits, n)
+					}
+				}
+				red, k := g.red.next(bits, sub)
+				bits >>= k & 63
+				n -= k
+				blue, k := g.blue.next(bits, sub)
+				bits >>= k & 63
+				n -= k
+				var p uint32
+				if g.fixedAlpha {
+					p = g.alphaBits | red<<16 | c.value | blue
+				} else {
+					if n < maxCodeLength {
+						if pos+8 <= dataLen {
+							bits |= binary.LittleEndian.Uint64(data[pos:]) << (n & 63)
+							pos += int(63-n) >> 3
+							n |= 56
+						} else {
+							pos, bits, n = fillSlow(data, pos, bits, n)
+						}
+					}
+					alpha, k := g.alpha.next(bits, sub)
+					bits >>= k & 63
+					n -= k
+					p = alpha<<24 | red<<16 | c.value | blue
+				}
+				pix[i] = p
+				cache[(p*cacheMul>>cacheShift)&cacheBufMask] = p
+				i++
+				continue
+			case packLength:
+				bits >>= c.length & 63
+				n -= uint(c.length)
+				sym = c.value
+			default: // packLongGreen
+				s, k := nextLong(bits, sub, c.value)
+				bits >>= k & 63
+				n -= k
+				if s < numLiterals {
+					var p uint32
+					if g.fixed {
+						p = g.literal | s<<8
+					} else {
+						if n < 30 {
+							if pos+8 <= dataLen {
+								bits |= binary.LittleEndian.Uint64(data[pos:]) << (n & 63)
+								pos += int(63-n) >> 3
+								n |= 56
+							} else {
+								pos, bits, n = fillSlow(data, pos, bits, n)
+							}
+						}
+						red, k := g.red.next(bits, sub)
+						bits >>= k & 63
+						n -= k
+						blue, k := g.blue.next(bits, sub)
+						bits >>= k & 63
+						n -= k
+						if g.fixedAlpha {
+							p = g.alphaBits | red<<16 | s<<8 | blue
+						} else {
+							if n < maxCodeLength {
+								if pos+8 <= dataLen {
+									bits |= binary.LittleEndian.Uint64(data[pos:]) << (n & 63)
+									pos += int(63-n) >> 3
+									n |= 56
+								} else {
+									pos, bits, n = fillSlow(data, pos, bits, n)
+								}
+							}
+							alpha, k := g.alpha.next(bits, sub)
+							bits >>= k & 63
+							n -= k
+							p = alpha<<24 | red<<16 | s<<8 | blue
+						}
+					}
+					pix[i] = p
+					cache[(p*cacheMul>>cacheShift)&cacheBufMask] = p
+					i++
+					continue
+				}
+				if s >= numLiterals+numLengthCodes {
+					p := cache[(s-numLiterals-numLengthCodes)&cacheBufMask]
+					if p == 0 {
+						cache[0] = 0
+					}
+					pix[i] = p
+					i++
+					continue
+				}
+				sym = s - numLiterals
+			}
+
+			length := int(sym) + 1
+			if sym >= 4 {
+				extra := uint(sym-2) >> 1
+				length = int(2+sym&1)<<extra + int(bits&(1<<extra-1)) + 1
+				bits >>= extra & 63
+				n -= extra
+			}
+			if n < maxCodeLength+18 {
+				if pos+8 <= dataLen {
+					bits |= binary.LittleEndian.Uint64(data[pos:]) << (n & 63)
+					pos += int(63-n) >> 3
+					n |= 56
+				} else {
+					pos, bits, n = fillSlow(data, pos, bits, n)
+				}
+			}
+			dsym, dk := g.dist.next(bits, sub)
+			bits >>= dk & 63
+			n -= dk
+			dcode := int(dsym) + 1
+			if dsym >= 4 {
+				extra := uint(dsym-2) >> 1
+				dcode = int(2+dsym&1)<<extra + int(bits&(1<<extra-1)) + 1
+				bits >>= extra & 63
+				n -= extra
+			}
+			dist := distanceFromCode(dcode, width)
+			if dist > i || length > len(pix)-i || pos-int(n>>3) > dataLen {
 				return errFormat
 			}
-			pos, bits, n = d.r.pos, d.r.bits, d.r.n
-			copyPixels(pix[i-dist:i+length], dist)
-			if cache != nil {
-				// If the copy repeats itself, the last round decides.
+			if dist == 1 {
+				p := pix[i-1]
+				dst := pix[i : i+length]
+				for k := range dst {
+					dst[k] = p
+				}
+				cache[(p*cacheMul>>cacheShift)&cacheBufMask] = p
+			} else {
+				copyPixels(pix[i-dist:i+length], dist)
 				last := ^pix[i]
 				for _, p := range pix[i+max(length-dist, 0) : i+length] {
 					if p != last {
 						last = p
-						cache[cacheIndex(p, cacheBits)&uint32(len(cache)-1)] = p
+						cache[(p*cacheMul>>cacheShift)&cacheBufMask] = p
 					}
 				}
 			}
@@ -423,7 +868,7 @@ func (d *decoder) pixels(pix []uint32, width, cacheBits, regionBits int, regions
 		if x >= width {
 			y += x / width
 			x %= width
-			if pos-int(n>>3) > len(data) {
+			if pos-int(n>>3) > dataLen {
 				return errTruncated
 			}
 			if progress != nil {
@@ -450,14 +895,6 @@ func copyPixels(pix []uint32, dist int) {
 	for k := dist; k < len(pix); k *= 2 {
 		copy(pix[k:], pix[:k])
 	}
-}
-
-func readPrefixed(r *bitReader, symbol uint32) int {
-	if symbol < 4 {
-		return int(symbol) + 1
-	}
-	n := int(symbol-2) >> 1
-	return int(2+symbol&1)<<n + int(r.take(n)) + 1
 }
 
 // readCode reads the lengths of a prefix code and builds its table.
@@ -539,7 +976,7 @@ type codeTable struct {
 }
 
 const (
-	rootBits = 8
+	rootBits = 9
 	subTable = 0x80
 )
 

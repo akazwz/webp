@@ -1,7 +1,6 @@
 package webp
 
 import (
-	"encoding/binary"
 	"image"
 	"image/color"
 	"math"
@@ -11,6 +10,7 @@ import (
 	"github.com/akazwz/webp/internal/dsp"
 	"github.com/akazwz/webp/internal/par"
 	"github.com/akazwz/webp/internal/vp8"
+	"github.com/akazwz/webp/internal/vp8l"
 )
 
 // forEachBand calls f for bands of rows that cover an image, some of them at the
@@ -117,81 +117,146 @@ func chroma(r, g, b int) (u, v byte) {
 // is opaque.
 func newPicture(m image.Image) (*vp8.Picture, []byte) {
 	w, h := m.Bounds().Dx(), m.Bounds().Dy()
-	p := vp8.NewPicture(w, h)
+	p := vp8.AcquirePicture(w, h)
 	if m, ok := m.(*image.YCbCr); ok && fromYCbCr(p, m) {
 		p.Extend()
 		return p, nil
 	}
 
-	var alpha []byte
-	if !isOpaque(m) {
-		alpha = make([]byte, w*h)
-	}
+	b := m.Bounds()
+	nrgba, isNRGBA := m.(*image.NRGBA)
+	knownOpaque := isOpaque(m)
 	var transparent atomic.Bool
-	read := rowReader(m)
-	tables := gammaTables()
+	var read func(y int, dst []byte)
+	if !isNRGBA {
+		read = rowReader(m)
+	}
 	stride := p.Stride()
-	even := (w + 1) &^ 1
+	evenW := w &^ 1
+	oddW := w&1 != 0
 	forEachBandOf(m, func(from, to int) {
 		opaque := true
-		rows := make([]byte, 8*even)
+		var rows []byte
+		if !isNRGBA {
+			rows = make([]byte, 8*w)
+		}
 		for y := from; y < to; y += 2 {
-			r0, r1 := rows[:4*even], rows[4*even:]
-			read(y, r0)
-			if y+1 < h {
-				read(y+1, r1)
-			} else {
-				copy(r1, r0)
-			}
-			if w != even {
-				copy(r0[4*w:], r0[4*w-4:4*w])
-				copy(r1[4*w:], r1[4*w-4:4*w])
-			}
-			for i, row := range [2][]byte{r0, r1} {
-				if y+i >= h {
-					break
-				}
-				out := p.Y[(y+i)*stride:][:w]
-				dsp.Luma(out, row)
-				if alpha != nil {
-					a := alpha[(y+i)*w:][:w]
-					for x := range a {
-						a[x] = row[4*x+3]
-						opaque = opaque && a[x] == 255
-					}
-				}
-			}
-			u, v := p.U[y/2*stride/2:][:even/2], p.V[y/2*stride/2:][:even/2]
-			for x := range u {
-				a, b := r0[8*x:][:8], r1[8*x:][:8]
-				var c [3]int
-				weight := int(a[3]) + int(a[7]) + int(b[3]) + int(b[7])
-				if weight == 4*255 || weight == 0 {
-					for i := range c {
-						sum := int(tables.linear[a[i]]) + int(tables.linear[a[4+i]]) +
-							int(tables.linear[b[i]]) + int(tables.linear[b[4+i]])
-						c[i] = int(tables.sample[(sum+2)>>2&4095])
-					}
+			var r0, r1 []byte
+			if isNRGBA {
+				o0 := nrgba.PixOffset(b.Min.X, b.Min.Y+y)
+				r0 = nrgba.Pix[o0 : o0+4*w]
+				if y+1 < h {
+					o1 := nrgba.PixOffset(b.Min.X, b.Min.Y+y+1)
+					r1 = nrgba.Pix[o1 : o1+4*w]
 				} else {
-					// Transparent pixels must not bleed into visible ones.
-					for i := range c {
-						sum := int(tables.linear[a[i]])*int(a[3]) + int(tables.linear[a[4+i]])*int(a[7]) +
-							int(tables.linear[b[i]])*int(b[3]) + int(tables.linear[b[4+i]])*int(b[7])
-						c[i] = int(tables.sample[(sum+weight/2)/weight&4095])
-					}
+					r1 = r0
 				}
-				u[x], v[x] = chroma(c[0], c[1], c[2])
+			} else {
+				r0, r1 = rows[:4*w], rows[4*w:]
+				read(y, r0)
+				if y+1 < h {
+					read(y+1, r1)
+				} else {
+					copy(r1, r0)
+				}
+			}
+			y0 := p.Y[y*stride:]
+			y1 := p.Y[(y+1)*stride:]
+			u := p.U[y/2*stride/2:]
+			v := p.V[y/2*stride/2:]
+			if evenW > 0 {
+				if !dsp.RGBAtoYUV420(y0[:evenW], y1[:evenW], u[:evenW/2], v[:evenW/2], r0[:4*evenW], r1[:4*evenW]) {
+					opaque = false
+				}
+			}
+			if oddW {
+				a := r0[4*(w-1):][:4]
+				c := r1[4*(w-1):][:4]
+				opaque = opaque && a[3] == 255 && c[3] == 255
+				y0[w-1] = byte((16839*uint32(a[0]) + 33059*uint32(a[1]) + 6420*uint32(a[2]) + 16<<16 + 1<<15) >> 16)
+				y1[w-1] = byte((16839*uint32(c[0]) + 33059*uint32(c[1]) + 6420*uint32(c[2]) + 16<<16 + 1<<15) >> 16)
+				u[w/2], v[w/2] = chroma(2*(int(a[0])+int(c[0])), 2*(int(a[1])+int(c[1])), 2*(int(a[2])+int(c[2])))
 			}
 		}
-		if !opaque {
+		if !knownOpaque && !opaque {
 			transparent.Store(true)
 		}
 	})
 	if !transparent.Load() {
-		alpha = nil
-	} else {
-		hideTransparent(p, alpha)
+		p.Extend()
+		return p, nil
 	}
+
+	// Extract alpha and recompute chroma for 2x2 blocks that have transparency
+	// so transparent pixels do not bleed into visible ones.
+	alpha := make([]byte, w*h)
+	tables := gammaTables()
+	even := (w + 1) &^ 1
+	forEachBandOf(m, func(from, to int) {
+		var rows []byte
+		if !isNRGBA {
+			rows = make([]byte, 8*even)
+		}
+		for y := from; y < to; y += 2 {
+			var r0, r1 []byte
+			if isNRGBA {
+				o0 := nrgba.PixOffset(b.Min.X, b.Min.Y+y)
+				r0 = nrgba.Pix[o0 : o0+4*w]
+				if y+1 < h {
+					o1 := nrgba.PixOffset(b.Min.X, b.Min.Y+y+1)
+					r1 = nrgba.Pix[o1 : o1+4*w]
+				} else {
+					r1 = r0
+				}
+			} else {
+				r0, r1 = rows[:4*even], rows[4*even:]
+				read(y, r0)
+				if y+1 < h {
+					read(y+1, r1)
+				} else {
+					copy(r1, r0)
+				}
+			}
+			a0 := alpha[y*w : (y+1)*w]
+			for x := range a0 {
+				a0[x] = r0[4*x+3]
+			}
+			if y+1 < h {
+				a1 := alpha[(y+1)*w : (y+2)*w]
+				for x := range a1 {
+					a1[x] = r1[4*x+3]
+				}
+			}
+			u, v := p.U[y/2*stride/2:][:even/2], p.V[y/2*stride/2:][:even/2]
+			for x := range evenW / 2 {
+				pa, pb := r0[8*x:][:8], r1[8*x:][:8]
+				weight := int(pa[3]) + int(pa[7]) + int(pb[3]) + int(pb[7])
+				if weight == 4*255 || weight == 0 {
+					continue
+				}
+				var c [3]int
+				for i := range c {
+					sum := int(tables.linear[pa[i]])*int(pa[3]) + int(tables.linear[pa[4+i]])*int(pa[7]) +
+						int(tables.linear[pb[i]])*int(pb[3]) + int(tables.linear[pb[4+i]])*int(pb[7])
+					c[i] = int(tables.sample[(sum+weight/2)/weight&4095])
+				}
+				u[x], v[x] = chroma(c[0], c[1], c[2])
+			}
+			if oddW {
+				pa, pb := r0[4*(w-1):][:4], r1[4*(w-1):][:4]
+				weight := 2 * (int(pa[3]) + int(pb[3]))
+				if weight != 4*255 && weight != 0 {
+					var c [3]int
+					for i := range c {
+						sum := 2 * (int(tables.linear[pa[i]])*int(pa[3]) + int(tables.linear[pb[i]])*int(pb[3]))
+						c[i] = int(tables.sample[(sum+weight/2)/weight&4095])
+					}
+					u[w/2], v[w/2] = chroma(c[0], c[1], c[2])
+				}
+			}
+		}
+	})
+	hideTransparent(p, alpha)
 	p.Extend()
 	return p, alpha
 }
@@ -266,26 +331,57 @@ func forEachBandOf(m image.Image, f func(from, to int)) {
 }
 
 func isOpaque(m image.Image) bool {
-	o, ok := m.(interface{ Opaque() bool })
-	return ok && o.Opaque()
+	// Only return true for types whose opacity is known in O(1); types like
+	// *image.NRGBA and *image.RGBA would scan every pixel single-threaded,
+	// whereas dsp.RGBAtoYUV420 checks alpha in SIMD registers during conversion.
+	switch m.(type) {
+	case *image.Gray, *image.Gray16, *image.YCbCr, *image.CMYK:
+		return true
+	case *image.Uniform:
+		return m.(*image.Uniform).Opaque()
+	}
+	return false
 }
 
-// packedPixels returns m as 0xAARRGGBB values.
-func packedPixels(m image.Image) []uint32 {
-	w, h := m.Bounds().Dx(), m.Bounds().Dy()
-	pix := make([]uint32, w*h)
+// packedPixels returns m as pooled 0xAARRGGBB values and reports whether every
+// pixel is opaque. The caller must release the returned handle with
+// vp8l.ReleasePixels when done.
+func packedPixels(m image.Image) ([]uint32, *[]uint32, bool) {
+	b := m.Bounds()
+	w, h := b.Dx(), b.Dy()
+	bp := vp8l.AcquirePixels(w * h)
+	pix := *bp
+	var transparent atomic.Bool
+	if nrgba, ok := m.(*image.NRGBA); ok {
+		forEachBand(w, h, func(from, to int) {
+			opaque := true
+			for y := from; y < to; y++ {
+				o := nrgba.PixOffset(b.Min.X, b.Min.Y+y)
+				if !dsp.LoadRGBA(pix[y*w:][:w], nrgba.Pix[o:o+4*w]) {
+					opaque = false
+				}
+			}
+			if !opaque {
+				transparent.Store(true)
+			}
+		})
+		return pix, bp, !transparent.Load()
+	}
 	read := rowReader(m)
 	forEachBandOf(m, func(from, to int) {
 		row := make([]byte, 4*w)
+		opaque := true
 		for y := from; y < to; y++ {
 			read(y, row)
-			for x := range pix[y*w:][:w] {
-				p := binary.BigEndian.Uint32(row[4*x:])
-				pix[y*w+x] = p>>8 | p<<24
+			if !dsp.LoadRGBA(pix[y*w:][:w], row) {
+				opaque = false
 			}
 		}
+		if !opaque {
+			transparent.Store(true)
+		}
 	})
-	return pix
+	return pix, bp, !transparent.Load()
 }
 
 // WebP uses the limited range of BT.601 (luma 16 to 235, chroma 16 to 240),

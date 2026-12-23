@@ -1,6 +1,7 @@
 package vp8
 
 import (
+	"encoding/binary"
 	"errors"
 	"math/bits"
 	"runtime"
@@ -58,7 +59,7 @@ type decoder struct {
 	useSkip                bool
 	probs                  coeffProbs
 
-	byPos     [4][17]*[3][probsPerContext]uint8 // probabilities for each position
+	flatProbs [4][17][4][16]uint8 // flat, power-of-2 strided probabilities per position
 	topModes  []uint8
 	leftModes [4]uint8
 	topCtx    []contexts
@@ -69,9 +70,10 @@ type decoder struct {
 type residual struct {
 	// Blocks without a bit in nzRows are zero. Reconstruction clears the others,
 	// which are few, so that the next macroblock can use them.
-	coeffs [6][4]block // four rows of luma, two of U, U, V, V
-	nzRows [6]uint8    // a bit per block with coefficients
-	acRows [4]uint8    // a bit per luma block with more than the first one
+	coeffs   [6][4]block // four rows of luma, two of U, U, V, V
+	nzRows   [6]uint8    // a bit per block with coefficients
+	acRows   [6]uint8    // a bit per block with coefficients beyond DC
+	wideRows [6]uint8    // a bit per block with any |coeff| > 2200
 }
 
 type decoderQuant struct{ y1, y2, uv [2]int32 }
@@ -272,9 +274,12 @@ func (d *decoder) header(rest []byte) error {
 			}
 		}
 	}
-	for typ := range d.byPos {
-		for n := range d.byPos[typ] {
-			d.byPos[typ][n] = &d.probs[typ][bands[n]]
+	for typ := range d.flatProbs {
+		for n := range d.flatProbs[typ] {
+			src := &d.probs[typ][bands[n]]
+			for ctx := range 3 {
+				copy(d.flatProbs[typ][n][ctx][:], src[ctx][:])
+			}
 		}
 	}
 	d.useSkip = r.flag()
@@ -287,51 +292,248 @@ func (d *decoder) header(rest []byte) error {
 	return nil
 }
 
+//go:noinline
+func fillBoolSlow(data []byte, pos int, value uint64, avail int) (int, uint64, int) {
+	for ; avail <= 48; avail += 8 {
+		value <<= 8
+		if pos < len(data) {
+			value |= uint64(data[pos])
+		}
+		pos++
+	}
+	return pos, value, avail
+}
+
 func (d *decoder) readModes(mb *decodedMB, x int) {
 	r := &d.r
+	data := r.data
+	dataLen := len(data)
+	pos, value, avail, rng, last := r.pos, r.value, r.n, r.rng, r.last
+
 	mb.segment = 0
-	if d.updateMap {
-		if r.get(d.treeProbs[0]) {
-			mb.segment = 2
-		}
-		if r.get(d.treeProbs[1+mb.segment>>1]) {
-			mb.segment++
+	if avail < 24 {
+		if pos+4 <= dataLen {
+			value = value<<32 | uint64(binary.BigEndian.Uint32(data[pos:]))
+			pos += 4
+			avail += 32
+		} else {
+			pos, value, avail = fillBoolSlow(data, pos, value, avail)
 		}
 	}
-	mb.skip = d.useSkip && r.get(d.skipProb)
-	mb.is4x4 = !r.get(145)
+	if d.updateMap {
+		av := uint(avail) & 63
+		split := (rng * uint32(d.treeProbs[0])) >> 8
+		var s uint32
+		if uint32(value>>av) > split {
+			value -= uint64(split+1) << av
+			s = rng - split
+			mb.segment = 2
+		} else {
+			s = split + 1
+		}
+		last = bits.LeadingZeros32(s) - 24
+		rng = s<<(uint(last)&7) - 1
+		avail -= last
+
+		av = uint(avail) & 63
+		split = (rng * uint32(d.treeProbs[1+mb.segment>>1])) >> 8
+		if uint32(value>>av) > split {
+			value -= uint64(split+1) << av
+			s = rng - split
+			mb.segment++
+		} else {
+			s = split + 1
+		}
+		last = bits.LeadingZeros32(s) - 24
+		rng = s<<(uint(last)&7) - 1
+		avail -= last
+	}
+
+	mb.skip = false
+	if d.useSkip {
+		av := uint(avail) & 63
+		split := (rng * uint32(d.skipProb)) >> 8
+		var s uint32
+		if uint32(value>>av) > split {
+			value -= uint64(split+1) << av
+			s = rng - split
+			mb.skip = true
+		} else {
+			s = split + 1
+		}
+		last = bits.LeadingZeros32(s) - 24
+		rng = s<<(uint(last)&7) - 1
+		avail -= last
+	}
+
+	if avail < 24 {
+		if pos+4 <= dataLen {
+			value = value<<32 | uint64(binary.BigEndian.Uint32(data[pos:]))
+			pos += 4
+			avail += 32
+		} else {
+			pos, value, avail = fillBoolSlow(data, pos, value, avail)
+		}
+	}
+	av := uint(avail) & 63
+	split := (rng * 145) >> 8
+	var s uint32
+	if uint32(value>>av) > split {
+		value -= uint64(split+1) << av
+		s = rng - split
+		mb.is4x4 = false
+	} else {
+		s = split + 1
+		mb.is4x4 = true
+	}
+	last = bits.LeadingZeros32(s) - 24
+	rng = s<<(uint(last)&7) - 1
+	avail -= last
+
 	top := d.topModes[4*x:][:4]
 	if mb.is4x4 {
+		left := &d.leftModes
 		for i := range mb.modes {
-			mode := readMode4(r, &subModeProbs[top[i&3]][d.leftModes[i>>2]])
+			p := &subModeProbs[top[i&3]][left[i>>2]]
+			node := int8(0)
+			for node >= 0 {
+				if avail < 8 {
+					if pos+4 <= dataLen {
+						value = value<<32 | uint64(binary.BigEndian.Uint32(data[pos:]))
+						pos += 4
+						avail += 32
+					} else {
+						pos, value, avail = fillBoolSlow(data, pos, value, avail)
+					}
+				}
+				av := uint(avail) & 63
+				next := &modeTree[node]
+				split := (rng * uint32(p[node])) >> 8
+				var s uint32
+				if uint32(value>>av) > split {
+					value -= uint64(split+1) << av
+					s = rng - split
+					node = next[1]
+				} else {
+					s = split + 1
+					node = next[0]
+				}
+				last = bits.LeadingZeros32(s) - 24
+				rng = s<<(uint(last)&7) - 1
+				avail -= last
+			}
+			mode := uint8(^node)
 			mb.modes[i] = mode
-			top[i&3], d.leftModes[i>>2] = mode, mode
+			top[i&3], left[i>>2] = mode, mode
 		}
 	} else {
-		mode := uint8(modeDC)
-		if r.get(156) {
-			mode = modeH
-			if r.get(128) {
-				mode = modeTM
+		if avail < 16 {
+			if pos+4 <= dataLen {
+				value = value<<32 | uint64(binary.BigEndian.Uint32(data[pos:]))
+				pos += 4
+				avail += 32
+			} else {
+				pos, value, avail = fillBoolSlow(data, pos, value, avail)
 			}
-		} else if r.get(163) {
-			mode = modeV
+		}
+		av := uint(avail) & 63
+		mode := uint8(modeDC)
+		split := (rng * 156) >> 8
+		if uint32(value>>av) > split {
+			value -= uint64(split+1) << av
+			s := rng - split
+			last = bits.LeadingZeros32(s) - 24
+			rng = s<<(uint(last)&7) - 1
+			avail -= last
+			mode = modeH
+			av = uint(avail) & 63
+			split = rng >> 1
+			if uint32(value>>av) > split {
+				value -= uint64(split+1) << av
+				s = rng - split
+				mode = modeTM
+			} else {
+				s = split + 1
+			}
+			last = bits.LeadingZeros32(s) - 24
+			rng = s<<(uint(last)&7) - 1
+			avail -= last
+		} else {
+			s := split + 1
+			last = bits.LeadingZeros32(s) - 24
+			rng = s<<(uint(last)&7) - 1
+			avail -= last
+			av = uint(avail) & 63
+			split = (rng * 163) >> 8
+			if uint32(value>>av) > split {
+				value -= uint64(split+1) << av
+				s = rng - split
+				mode = modeV
+			} else {
+				s = split + 1
+			}
+			last = bits.LeadingZeros32(s) - 24
+			rng = s<<(uint(last)&7) - 1
+			avail -= last
 		}
 		mb.modes[0] = mode
-		for i := range top {
-			top[i], d.leftModes[i] = mode, mode
-		}
+		top[0], top[1], top[2], top[3] = mode, mode, mode, mode
+		d.leftModes[0], d.leftModes[1], d.leftModes[2], d.leftModes[3] = mode, mode, mode, mode
 	}
+
 	mb.modeUV = modeDC
-	if r.get(142) {
-		mb.modeUV = modeV
-		if r.get(114) {
-			mb.modeUV = modeH
-			if r.get(183) {
-				mb.modeUV = modeTM
-			}
+	if avail < 24 {
+		if pos+4 <= dataLen {
+			value = value<<32 | uint64(binary.BigEndian.Uint32(data[pos:]))
+			pos += 4
+			avail += 32
+		} else {
+			pos, value, avail = fillBoolSlow(data, pos, value, avail)
 		}
 	}
+	av = uint(avail) & 63
+	split = (rng * 142) >> 8
+	if uint32(value>>av) > split {
+		value -= uint64(split+1) << av
+		s := rng - split
+		last = bits.LeadingZeros32(s) - 24
+		rng = s<<(uint(last)&7) - 1
+		avail -= last
+		mb.modeUV = modeV
+		av = uint(avail) & 63
+		split = (rng * 114) >> 8
+		if uint32(value>>av) > split {
+			value -= uint64(split+1) << av
+			s = rng - split
+			last = bits.LeadingZeros32(s) - 24
+			rng = s<<(uint(last)&7) - 1
+			avail -= last
+			mb.modeUV = modeH
+			av = uint(avail) & 63
+			split = (rng * 183) >> 8
+			if uint32(value>>av) > split {
+				value -= uint64(split+1) << av
+				s = rng - split
+				mb.modeUV = modeTM
+			} else {
+				s = split + 1
+			}
+			last = bits.LeadingZeros32(s) - 24
+			rng = s<<(uint(last)&7) - 1
+			avail -= last
+		} else {
+			s = split + 1
+			last = bits.LeadingZeros32(s) - 24
+			rng = s<<(uint(last)&7) - 1
+			avail -= last
+		}
+	} else {
+		s = split + 1
+		last = bits.LeadingZeros32(s) - 24
+		rng = s<<(uint(last)&7) - 1
+		avail -= last
+	}
+	r.pos, r.value, r.n, r.rng, r.last = pos, value, avail, rng, last
 }
 
 // modeTree is the code of the 4x4 modes. Each node has two entries, for a zero
@@ -348,43 +550,18 @@ var modeTree = [9][2]int8{
 	{^modeHD, ^modeHU},
 }
 
-func readMode4(r *boolReader, p *[9]uint8) uint8 {
-	value, avail, size, last := r.value, r.n, r.size, 0
-	node := int8(0)
-	for node >= 0 {
-		if avail < 0 {
-			r.value, r.n = value, avail
-			r.fill()
-			value, avail = r.value, r.n
-		}
-		next := &modeTree[node]
-		split := 1 + (size-1)*uint32(p[node])>>8
-		top := uint64(split) << 56
-		if value < top {
-			size = split
-			node = next[0]
-		} else {
-			value -= top
-			size -= split
-			node = next[1]
-		}
-		size, last = normalize(size)
-		value <<= uint(last)
-		avail -= last
-	}
-	r.value, r.n, r.size, r.last = value, avail, size, last
-	return uint8(^node)
-}
-
 // readCoefficients reads the levels of a macroblock and dequantizes them.
 func (d *decoder) readCoefficients(r *boolReader, mb *decodedMB, res *residual, x int) {
-	top, left := &d.topCtx[x], &d.leftCtx
+	d.readCoefficientsWithCtx(r, mb, res, &d.topCtx[x], &d.leftCtx)
+}
+
+func (d *decoder) readCoefficientsWithCtx(r *boolReader, mb *decodedMB, res *residual, top, left *contexts) {
 	inner := 0
 	if mb.is4x4 {
 		inner = 1
 	}
 	mb.filter = d.filters[mb.segment][inner]
-	res.nzRows, res.acRows = [6]uint8{}, [4]uint8{}
+	res.nzRows, res.acRows, res.wideRows = [6]uint8{}, [6]uint8{}, [6]uint8{}
 	if mb.skip {
 		dcTop, dcLeft := top[contextDC], left[contextDC]
 		*top, *left = contexts{}, contexts{}
@@ -394,203 +571,429 @@ func (d *decoder) readCoefficients(r *boolReader, mb *decodedMB, res *residual, 
 		mb.filter.inner = mb.is4x4
 		return
 	}
+
+	data := r.data
+	dataLen := len(data)
+	pos, value, avail, rng, last := r.pos, r.value, r.n, r.rng, r.last
+
 	q := &d.quant[mb.segment]
-	typ, first := typeI4, 0
+	lumaProbs := &d.flatProbs[typeI4]
+	first := 0
 	any := uint8(0)
 	if !mb.is4x4 {
-		var dc, out block
-		nz := uint8(min(d.readBlock(r, typeI16DC, top[contextDC]+left[contextDC], &q.y2, 0, &dc), 1))
-		top[contextDC], left[contextDC] = nz, nz
-		if nz != 0 {
+		dcProbs := &d.flatProbs[typeI16DC]
+		ctx := top[contextDC] + left[contextDC]
+		if avail < 8 {
+			if pos+4 <= dataLen {
+				value = value<<32 | uint64(binary.BigEndian.Uint32(data[pos:]))
+				pos += 4
+				avail += 32
+			} else {
+				pos, value, avail = fillBoolSlow(data, pos, value, avail)
+			}
+		}
+		av := uint(avail) & 63
+		split := (rng * uint32(dcProbs[0][ctx][0])) >> 8
+		if uint32(value>>av) <= split {
+			s := split + 1
+			last = bits.LeadingZeros32(s) - 24
+			rng = s<<(uint(last)&7) - 1
+			avail -= last
+			top[contextDC], left[contextDC] = 0, 0
+		} else {
+			value -= uint64(split+1) << av
+			s := rng - split
+			shift := bits.LeadingZeros32(s) - 24
+			rng = s<<(uint(shift)&7) - 1
+			avail -= shift
+			var dc, out block
+			_, _, pos, value, avail, rng, last = readBlockBody(dcProbs, data, pos, value, avail, rng, 0, ctx, q.y2[0], q.y2[1], &dc)
+			top[contextDC], left[contextDC] = 1, 1
 			any = 1
 			inverseWHT(&dc, &out)
 			for i, v := range out {
-				res.coeffs[i>>2][i&3][0] = v
 				if v != 0 {
-					res.nzRows[i>>2] |= 1 << (i & 3)
+					res.coeffs[i>>2][i&3][0] = v
+					bit := uint8(1) << (i & 3)
+					res.nzRows[i>>2] |= bit
+					if uint32(int32(v)+2200) > 4400 {
+						res.wideRows[i>>2] |= bit
+					}
 				}
 			}
 		}
-		typ, first = typeI16AC, 1
+		lumaProbs = &d.flatProbs[typeI16AC]
+		first = 1
 	}
+
+	qy0, qy1 := q.y1[0], q.y1[1]
+	lumaEOB := &lumaProbs[first]
 	for by := range 4 {
+		lCtx := left[by]
+		nzRow, acRow, wideRow := res.nzRows[by], uint8(0), res.wideRows[by]
 		for bx := range 4 {
-			end := d.readBlock(r, typ, top[bx]+left[by], &q.y1, first, &res.coeffs[by][bx])
-			nz := uint8(min(end, 1))
-			res.acRows[by] |= uint8(min(end>>1, 1)) << bx
-			top[bx], left[by] = nz, nz
-			res.nzRows[by] |= nz << bx
+			ctx := top[bx] + lCtx
+			if avail < 8 {
+				if pos+4 <= dataLen {
+					value = value<<32 | uint64(binary.BigEndian.Uint32(data[pos:]))
+					pos += 4
+					avail += 32
+				} else {
+					pos, value, avail = fillBoolSlow(data, pos, value, avail)
+				}
+			}
+			av := uint(avail) & 63
+			split := (rng * uint32(lumaEOB[ctx][0])) >> 8
+			if uint32(value>>av) <= split {
+				s := split + 1
+				last = bits.LeadingZeros32(s) - 24
+				rng = s<<(uint(last)&7) - 1
+				avail -= last
+				top[bx], lCtx = 0, 0
+				continue
+			}
+			value -= uint64(split+1) << av
+			s := rng - split
+			shift := bits.LeadingZeros32(s) - 24
+			rng = s<<(uint(shift)&7) - 1
+			avail -= shift
+			var end int
+			var wide bool
+			end, wide, pos, value, avail, rng, last = readBlockBody(lumaProbs, data, pos, value, avail, rng, first, ctx, qy0, qy1, &res.coeffs[by][bx])
+			bit := uint8(1) << bx
+			nzRow |= bit
+			if end > 1 {
+				acRow |= bit
+			}
+			if wide {
+				wideRow |= bit
+			}
+			top[bx], lCtx = 1, 1
 		}
-		any |= res.nzRows[by]
+		left[by] = lCtx
+		res.nzRows[by], res.acRows[by], res.wideRows[by] = nzRow, acRow, wideRow
+		any |= nzRow
 	}
+
+	chromaProbs := &d.flatProbs[typeChroma]
+	chromaEOB := &chromaProbs[0]
+	qc0, qc1 := q.uv[0], q.uv[1]
 	for c := 0; c < 4; c += 2 {
 		for by := range 2 {
+			lCtx := left[4+c+by]
+			nzRow, acRow, wideRow := res.nzRows[4+by], res.acRows[4+by], res.wideRows[4+by]
 			for bx := range 2 {
-				nz := uint8(min(d.readBlock(r, typeChroma, top[4+c+bx]+left[4+c+by], &q.uv, 0, &res.coeffs[4+by][c+bx]), 1))
-				top[4+c+bx], left[4+c+by] = nz, nz
-				res.nzRows[4+by] |= nz << (c + bx)
-				any |= nz
+				ctx := top[4+c+bx] + lCtx
+				if avail < 8 {
+					if pos+4 <= dataLen {
+						value = value<<32 | uint64(binary.BigEndian.Uint32(data[pos:]))
+						pos += 4
+						avail += 32
+					} else {
+						pos, value, avail = fillBoolSlow(data, pos, value, avail)
+					}
+				}
+				av := uint(avail) & 63
+				split := (rng * uint32(chromaEOB[ctx][0])) >> 8
+				if uint32(value>>av) <= split {
+					s := split + 1
+					last = bits.LeadingZeros32(s) - 24
+					rng = s<<(uint(last)&7) - 1
+					avail -= last
+					top[4+c+bx], lCtx = 0, 0
+					continue
+				}
+				value -= uint64(split+1) << av
+				s := rng - split
+				shift := bits.LeadingZeros32(s) - 24
+				rng = s<<(uint(shift)&7) - 1
+				avail -= shift
+				var end int
+				var wide bool
+				end, wide, pos, value, avail, rng, last = readBlockBody(chromaProbs, data, pos, value, avail, rng, 0, ctx, qc0, qc1, &res.coeffs[4+by][c+bx])
+				bit := uint8(1) << (c + bx)
+				nzRow |= bit
+				if end > 1 {
+					acRow |= bit
+				}
+				if wide {
+					wideRow |= bit
+				}
+				top[4+c+bx], lCtx = 1, 1
 			}
+			left[4+c+by] = lCtx
+			res.nzRows[4+by], res.acRows[4+by], res.wideRows[4+by] = nzRow, acRow, wideRow
+			any |= nzRow
 		}
 	}
+	r.pos, r.value, r.n, r.rng, r.last = pos, value, avail, rng, last
 	mb.filter.inner = mb.is4x4 || any != 0
 }
 
-// readBlock reads the coefficients of a block from position n on. It returns
-// the end of the coefficients that have tokens, or zero if there are none.
-//
-// Most of the decoding time is spent here, so the common symbols are decoded
-// in place, on local copies of the reader's state. Each takes up to seven bits.
-func (d *decoder) readBlock(r *boolReader, typ int, ctx uint8, q *[2]int32, n int, out *block) int {
-	probs := &d.byPos[typ]
+// readBlockBody decodes a non-empty coefficient block after its initial
+// non-EOB flag has already been consumed. A single inline 32-bit refill at the
+// top of each iteration guarantees >= 24 bits (enough for p[1], p[2], sign,
+// and p[0], at most 22 bits) with zero function calls in the hot path.
+func readBlockBody(probs *[17][4][16]uint8, data []byte, pos int, value uint64, avail int, rng uint32, n int, ctx uint8, q0, q1 int32, out *block) (int, bool, int, uint64, int, uint32, int) {
+	dataLen := len(data)
 	p := &probs[n][ctx]
-	value, avail, size := r.value, r.n, r.size
-	if avail < 0 {
-		r.fill()
-		value, avail = r.value, r.n
-	}
-	split := 1 + (size-1)*uint32(p[0])>>8
-	top := uint64(split) << 56
-	if value < top {
-		size, shift := normalize(split)
-		r.size = size
-		r.value = value << uint(shift)
-		r.n = avail - shift
-		r.last = shift
-		return 0
-	}
-	value -= top
-	size -= split
-	var shift int
-	size, shift = normalize(size)
-	value <<= uint(shift)
-	avail -= shift
+	wide := false
 	for {
-		if avail < 28 {
-			r.value, r.n = value, avail
-			r.fill()
-			value, avail = r.value, r.n
+		if avail < 24 {
+			if pos+4 <= dataLen {
+				value = value<<32 | uint64(binary.BigEndian.Uint32(data[pos:]))
+				pos += 4
+				avail += 32
+			} else {
+				pos, value, avail = fillBoolSlow(data, pos, value, avail)
+			}
 		}
 		// Is the coefficient zero?
-		split := 1 + (size-1)*uint32(p[1])>>8
-		top := uint64(split) << 56
-		if value < top {
-			var shift int
-			size, shift = normalize(split)
-			value <<= uint(shift)
+		av := uint(avail) & 63
+		split := (rng * uint32(p[1])) >> 8
+		if uint32(value>>av) <= split {
+			s := split + 1
+			shift := bits.LeadingZeros32(s) - 24
+			rng = s<<(uint(shift)&7) - 1
 			avail -= shift
 			n++
 			if n == 16 {
-				r.value, r.n, r.size, r.last = value, avail, size, shift
-				return 16
+				return 16, wide, pos, value, avail, rng, shift
 			}
 			p = &probs[n][0]
 			continue
 		}
-		value -= top
-		size -= split
-		var shift int
-		size, shift = normalize(size)
-		value <<= uint(shift)
+		value -= uint64(split+1) << av
+		s := rng - split
+		shift := bits.LeadingZeros32(s) - 24
+		rng = s<<(uint(shift)&7) - 1
 		avail -= shift
 
 		// Is it larger than one?
-		v := int32(1)
-		next := probs[n+1]
-		split = 1 + (size-1)*uint32(p[2])>>8
-		top = uint64(split) << 56
-		if value < top {
-			size, shift = normalize(split)
-			value <<= uint(shift)
+		av = uint(avail) & 63
+		split = (rng * uint32(p[2])) >> 8
+		var c int16
+		if uint32(value>>av) <= split {
+			s = split + 1
+			shift = bits.LeadingZeros32(s) - 24
+			rng = s<<(uint(shift)&7) - 1
 			avail -= shift
-			p = &next[1]
-		} else {
-			value -= top
-			size -= split
-			r.size, shift = normalize(size)
-			r.value = value << uint(shift)
-			r.n = avail - shift
-			v = readLarge(r, p)
-			if r.n < 14 {
-				r.fill()
+			p = &probs[n+1][1]
+			// Sign bit (prob=128): rng <= 253 so shift is guaranteed to be 1.
+			// Since |v| == 1 and max quantizer <= 264 << 2200, skip multiply & wide check.
+			av = uint(avail) & 63
+			split = rng >> 1
+			v8 := uint32(value >> av)
+			mask := uint32(int32(split-v8) >> 31)
+			value -= uint64((split+1)&mask) << av
+			avail--
+			rng = (rng + mask) | 1
+			qv := q1
+			if n == 0 {
+				qv = q0
 			}
-			value, avail, size = r.value, r.n, r.size
-			p = &next[2]
+			c = int16((qv ^ int32(mask)) - int32(mask))
+		} else {
+			value -= uint64(split+1) << av
+			s = rng - split
+			shift = bits.LeadingZeros32(s) - 24
+			rng = s<<(uint(shift)&7) - 1
+			avail -= shift
+			// Ensure >= 24 bits for inline v in [2..4] (at most 3 bools = 21 bits + 1 sign bit).
+			if avail < 24 {
+				if pos+4 <= dataLen {
+					value = value<<32 | uint64(binary.BigEndian.Uint32(data[pos:]))
+					pos += 4
+					avail += 32
+				} else {
+					pos, value, avail = fillBoolSlow(data, pos, value, avail)
+				}
+			}
+			var v int32
+			av = uint(avail) & 63
+			split = (rng * uint32(p[3])) >> 8
+			if uint32(value>>av) <= split {
+				s = split + 1
+				shift = bits.LeadingZeros32(s) - 24
+				rng = s<<(uint(shift)&7) - 1
+				avail -= shift
+				av = uint(avail) & 63
+				split = (rng * uint32(p[4])) >> 8
+				if uint32(value>>av) <= split {
+					s = split + 1
+					shift = bits.LeadingZeros32(s) - 24
+					rng = s<<(uint(shift)&7) - 1
+					avail -= shift
+					v = 2
+				} else {
+					value -= uint64(split+1) << av
+					s = rng - split
+					shift = bits.LeadingZeros32(s) - 24
+					rng = s<<(uint(shift)&7) - 1
+					avail -= shift
+					av = uint(avail) & 63
+					split = (rng * uint32(p[5])) >> 8
+					if uint32(value>>av) <= split {
+						s = split + 1
+						shift = bits.LeadingZeros32(s) - 24
+						rng = s<<(uint(shift)&7) - 1
+						avail -= shift
+						v = 3
+					} else {
+						value -= uint64(split+1) << av
+						s = rng - split
+						shift = bits.LeadingZeros32(s) - 24
+						rng = s<<(uint(shift)&7) - 1
+						avail -= shift
+						v = 4
+					}
+				}
+				// Sign bit (prob=128): rng <= 253 so shift is guaranteed to be 1.
+				// Since v <= 4 and max quantizer <= 264, |c| <= 1056 << 2200 (never wide).
+				av = uint(avail) & 63
+				split = rng >> 1
+				v8 := uint32(value >> av)
+				mask := uint32(int32(split-v8) >> 31)
+				value -= uint64((split+1)&mask) << av
+				avail--
+				rng = (rng + mask) | 1
+				v = (v ^ int32(mask)) - int32(mask)
+				qv := q1
+				if n == 0 {
+					qv = q0
+				}
+				c = int16(v * qv)
+				if uint32(int32(c)+2200) > 4400 {
+					wide = true
+				}
+				if avail < 8 {
+					if pos+4 <= dataLen {
+						value = value<<32 | uint64(binary.BigEndian.Uint32(data[pos:]))
+						pos += 4
+						avail += 32
+					} else {
+						pos, value, avail = fillBoolSlow(data, pos, value, avail)
+					}
+				}
+			} else {
+				value -= uint64(split+1) << av
+				s = rng - split
+				shift = bits.LeadingZeros32(s) - 24
+				rng = s<<(uint(shift)&7) - 1
+				avail -= shift
+				v, value, avail, rng, pos = readVeryLarge(p, data, dataLen, value, avail, rng, pos)
+				if avail < 16 {
+					if pos+4 <= dataLen {
+						value = value<<32 | uint64(binary.BigEndian.Uint32(data[pos:]))
+						pos += 4
+						avail += 32
+					} else {
+						pos, value, avail = fillBoolSlow(data, pos, value, avail)
+					}
+				}
+				av = uint(avail) & 63
+				split = rng >> 1
+				v8 := uint32(value >> av)
+				mask := uint32(int32(split-v8) >> 31)
+				value -= uint64((split+1)&mask) << av
+				avail--
+				rng = (rng + mask) | 1
+				v = (v ^ int32(mask)) - int32(mask)
+				qv := q1
+				if n == 0 {
+					qv = q0
+				}
+				c = int16(v * qv)
+				if uint32(int32(c)+2200) > 4400 {
+					wide = true
+				}
+			}
+			p = &probs[n+1][2]
 		}
-
-		// The sign is unpredictable, so avoid a branch.
-		split = (size + 1) >> 1
-		_, less := bits.Sub64(value, uint64(split)<<56, 0)
-		negative := less - 1 // all ones, or zero
-		value -= uint64(split) << 56 & negative
-		size = split + (size-2*split)&uint32(negative)
-		size, shift = normalize(size)
-		value <<= uint(shift)
-		avail -= shift
-		v = (v ^ int32(negative)) - int32(negative)
-		out[zigzag[n&15]&15] = int16(v * q[min(n, 1)])
+		out[zigzag[n&15]&15] = c
 		n++
 		if n == 16 {
-			r.value, r.n, r.size, r.last = value, avail, size, shift
-			return 16
+			return 16, wide, pos, value, avail, rng, 1
 		}
 
 		// Do more coefficients follow?
-		split = 1 + (size-1)*uint32(p[0])>>8
-		top = uint64(split) << 56
-		if value < top {
-			size, shift = normalize(split)
-			r.size = size
-			r.value = value << uint(shift)
-			r.n = avail - shift
-			r.last = shift
-			return n
+		av = uint(avail) & 63
+		split = (rng * uint32(p[0])) >> 8
+		if uint32(value>>av) <= split {
+			s = split + 1
+			shift = bits.LeadingZeros32(s) - 24
+			return n, wide, pos, value, avail - shift, s<<(uint(shift)&7) - 1, shift
 		}
-		value -= top
-		size -= split
-		size, shift = normalize(size)
-		value <<= uint(shift)
+		value -= uint64(split+1) << av
+		s = rng - split
+		shift = bits.LeadingZeros32(s) - 24
+		rng = s<<(uint(shift)&7) - 1
 		avail -= shift
 	}
 }
 
-func readLarge(r *boolReader, p *[probsPerContext]uint8) int32 {
-	bit := func(prob uint8) int32 {
-		if r.get(prob) {
-			return 1
+type largeReader struct {
+	data  []byte
+	pos   int
+	value uint64
+	avail int
+	rng   uint32
+}
+
+func (lr *largeReader) bit(prob uint8) int32 {
+	if lr.avail < 8 {
+		if lr.pos+4 <= len(lr.data) {
+			lr.value = lr.value<<32 | uint64(binary.BigEndian.Uint32(lr.data[lr.pos:]))
+			lr.pos += 4
+			lr.avail += 32
+		} else {
+			lr.pos, lr.value, lr.avail = fillBoolSlow(lr.data, lr.pos, lr.value, lr.avail)
 		}
-		return 0
 	}
-	if !r.get(p[3]) {
-		if !r.get(p[4]) {
-			return 2
-		}
-		return 3 + bit(p[5])
+	av := uint(lr.avail) & 63
+	split := (lr.rng * uint32(prob)) >> 8
+	var res int32
+	var s uint32
+	if uint32(lr.value>>av) > split {
+		lr.value -= uint64(split+1) << av
+		s = lr.rng - split
+		res = 1
+	} else {
+		s = split + 1
 	}
-	if !r.get(p[6]) {
-		if !r.get(p[7]) {
-			return 5 + bit(159)
+	shift := bits.LeadingZeros32(s) - 24
+	lr.rng = s<<(uint(shift)&7) - 1
+	lr.avail -= shift
+	return res
+}
+
+//go:noinline
+func readVeryLarge(p *[16]uint8, data []byte, dataLen int, value uint64, avail int, rng uint32, pos int) (int32, uint64, int, uint32, int) {
+	lr := largeReader{data: data, pos: pos, value: value, avail: avail, rng: rng}
+	if lr.bit(p[6]) == 0 {
+		if lr.bit(p[7]) == 0 {
+			return 5 + lr.bit(159), lr.value, lr.avail, lr.rng, lr.pos
 		}
-		return 7 + 2*bit(165) + bit(145)
+		return 7 + 2*lr.bit(165) + lr.bit(145), lr.value, lr.avail, lr.rng, lr.pos
 	}
 	var extra []uint8
 	base := int32(3)
-	if !r.get(p[8]) {
-		if !r.get(p[9]) {
+	if lr.bit(p[8]) == 0 {
+		if lr.bit(p[9]) == 0 {
 			base, extra = base+8, extraBits3
 		} else {
 			base, extra = base+8<<1, extraBits4
 		}
-	} else if !r.get(p[10]) {
+	} else if lr.bit(p[10]) == 0 {
 		base, extra = base+8<<2, extraBits5
 	} else {
 		base, extra = base+8<<3, extraBits6
 	}
 	v := int32(0)
 	for _, prob := range extra {
-		v = v<<1 | bit(prob)
+		v = v<<1 | lr.bit(prob)
 	}
-	return base + v
+	return base + v, lr.value, lr.avail, lr.rng, lr.pos
 }
 
 // topRow holds, for each column, unfiltered samples from the lower edge of the
@@ -604,40 +1007,68 @@ func newTopRow(mbW int) *topRow {
 // A reconstructor handles the macroblocks of a row from left to right.
 type reconstructor struct {
 	*decoder
-	top    *topRow
+	topIn  *topRow
+	topOut *topRow
 	corner [3]byte // samples of Y, U and V above and to the left of the next macroblock
+	leftY  [16]byte
+	leftU  [8]byte
+	leftV  [8]byte
 	work   [workLen]byte
 }
 
 func (d *decoder) newReconstructor(top *topRow) *reconstructor {
-	return &reconstructor{decoder: d, top: top}
+	return &reconstructor{decoder: d, topIn: top, topOut: top}
+}
+
+func reconstructRow4(row []byte, res *residual, idx int) {
+	nz := res.nzRows[idx]
+	if nz == 0 {
+		return
+	}
+	if res.acRows[idx] == 0 {
+		c := &res.coeffs[idx]
+		dc := [4]int16{c[0][0], c[1][0], c[2][0], c[3][0]}
+		dsp.AddDC4(row, &dc, row)
+		c[0][0], c[1][0], c[2][0], c[3][0] = 0, 0, 0, 0
+		return
+	}
+	if bits.OnesCount8(nz) == 1 {
+		bx := bits.TrailingZeros8(nz)
+		c := &res.coeffs[idx][bx]
+		if res.wideRows[idx] != 0 {
+			dsp.InverseDCT(row[4*bx:], c)
+		} else {
+			dsp.InverseDCTFast(row[4*bx:], c)
+		}
+		*c = block{}
+		return
+	}
+	if res.wideRows[idx] != 0 {
+		dsp.InverseDCT4(row, &res.coeffs[idx], row)
+	} else {
+		dsp.InverseDCT4Fast(row, &res.coeffs[idx], row)
+	}
+	for m := nz; m != 0; m &= m - 1 {
+		res.coeffs[idx][bits.TrailingZeros8(m)] = block{}
+	}
 }
 
 // reconstruct predicts a macroblock, adds the residuals and stores it.
 func (d *reconstructor) reconstruct(mb *decodedMB, res *residual, x, y int) {
-	top := d.top
+	topIn, topOut := d.topIn, d.topOut
 	out := d.work[:]
 	stY := d.pic.Stride()
 	stC := stY / 2
 	oY, oC := 16*(y*stY+x), 8*(y*stC+x)
 
 	var topY, topU, topV, leftY, leftU, leftV []byte
-	var ly [16]byte
-	var lu, lv [8]byte
 	cornerY, cornerU, cornerV := byte(127), byte(127), byte(127)
 	if y > 0 {
-		topY, topU, topV = top.y[16*x:][:16], top.u[8*x:][:8], top.v[8*x:][:8]
+		topY, topU, topV = topIn.y[16*x:][:16], topIn.u[8*x:][:8], topIn.v[8*x:][:8]
 		cornerY, cornerU, cornerV = 129, 129, 129
 	}
 	if x > 0 {
-		// The macroblock to the left is still in the picture, unfiltered.
-		for i := range ly {
-			ly[i] = d.pic.Y[oY+i*stY-1]
-		}
-		for i := range lu {
-			lu[i], lv[i] = d.pic.U[oC+i*stC-1], d.pic.V[oC+i*stC-1]
-		}
-		leftY, leftU, leftV = ly[:], lu[:], lv[:]
+		leftY, leftU, leftV = d.leftY[:], d.leftU[:], d.leftV[:]
 		if y > 0 {
 			cornerY, cornerU, cornerV = d.corner[0], d.corner[1], d.corner[2]
 		}
@@ -647,35 +1078,43 @@ func (d *reconstructor) reconstruct(mb *decodedMB, res *residual, x, y int) {
 		d.predictBlocks(mb, res, x, topY, leftY, cornerY)
 	} else {
 		predictMode(out, topY, leftY, cornerY, 16, int(mb.modes[0]))
-		for i, nz := range res.nzRows[:4] {
-			if nz != 0 {
-				row := out[4*i*stride:]
-				dsp.InverseDCT4(row, &res.coeffs[i], row)
-				res.coeffs[i] = [4]block{}
+		if !mb.skip {
+			for i := range 4 {
+				if res.nzRows[i] != 0 {
+					reconstructRow4(out[4*i*stride:], res, i)
+				}
 			}
 		}
 	}
 	predictMode(out[offU:], topU, leftU, cornerU, 8, int(mb.modeUV))
 	predictMode(out[offV:], topV, leftV, cornerV, 8, int(mb.modeUV))
-	for i, nz := range res.nzRows[4:] {
-		if nz != 0 {
-			row := out[4*i*stride+offU:]
-			dsp.InverseDCT4(row, &res.coeffs[4+i], row)
-			res.coeffs[4+i] = [4]block{}
+	if !mb.skip {
+		for i := range 2 {
+			if res.nzRows[4+i] != 0 {
+				reconstructRow4(out[4*i*stride+offU:], res, 4+i)
+			}
 		}
 	}
 
-	d.corner = [3]byte{top.y[16*x+15], top.u[8*x+7], top.v[8*x+7]}
+	if y > 0 {
+		d.corner = [3]byte{topIn.y[16*x+15], topIn.u[8*x+7], topIn.v[8*x+7]}
+	}
 	for i := range 16 {
-		*(*[16]byte)(d.pic.Y[oY+i*stY:]) = [16]byte(out[i*stride:])
+		row := out[i*stride:]
+		*(*[16]byte)(d.pic.Y[oY+i*stY:]) = [16]byte(row)
+		d.leftY[i] = row[15]
 	}
 	for i := range 8 {
-		*(*[8]byte)(d.pic.U[oC+i*stC:]) = [8]byte(out[i*stride+offU:])
-		*(*[8]byte)(d.pic.V[oC+i*stC:]) = [8]byte(out[i*stride+offV:])
+		rowU := out[i*stride+offU:]
+		rowV := out[i*stride+offV:]
+		*(*[8]byte)(d.pic.U[oC+i*stC:]) = [8]byte(rowU)
+		*(*[8]byte)(d.pic.V[oC+i*stC:]) = [8]byte(rowV)
+		d.leftU[i] = rowU[7]
+		d.leftV[i] = rowV[7]
 	}
-	copy(top.y[16*x:][:16], out[15*stride:])
-	copy(top.u[8*x:][:8], out[7*stride+offU:])
-	copy(top.v[8*x:][:8], out[7*stride+offV:])
+	copy(topOut.y[16*x:][:16], out[15*stride:])
+	copy(topOut.u[8*x:][:8], out[7*stride+offU:])
+	copy(topOut.v[8*x:][:8], out[7*stride+offV:])
 }
 
 // predictBlocks reconstructs luma with a mode for each 4x4 block.
@@ -683,31 +1122,64 @@ func (d *reconstructor) predictBlocks(mb *decodedMB, res *residual, x int, topY,
 	var b i4Border
 	b.init(topY, leftY, corner)
 	if topY != nil && x+1 < d.mbW {
-		copy(b[33:], d.top.y[16*(x+1):][:4])
+		*(*[4]byte)(b[33:]) = *(*[4]byte)(d.topIn.y[16*(x+1):])
 	}
 	out := d.work[:]
-	for i, mode := range mb.modes {
-		p := out[4*(i>>2)*stride+4*(i&3):]
-		dsp.Predict4(p, b.block(i), int(mode))
-		if res.nzRows[i>>2]>>(i&3)&1 != 0 {
-			c := &res.coeffs[i>>2][i&3]
-			if res.acRows[i>>2]>>(i&3)&1 != 0 {
-				dsp.InverseDCT(p, c)
-			} else {
-				addDC(p, (int(c[0])+4)>>3)
+	for by := range 4 {
+		nzRow := res.nzRows[by]
+		acRow := res.acRows[by]
+		wideRow := res.wideRows[by]
+		rowOff := 4 * by * stride
+		for bx := range 4 {
+			i := 4*by + bx
+			p := out[rowOff+4*bx:]
+			bd := b.block(i)
+			switch mode := int(mb.modes[i]); mode {
+			case modeDC:
+				sum := uint32(bd[0]) + uint32(bd[1]) + uint32(bd[2]) + uint32(bd[3]) +
+					uint32(bd[5]) + uint32(bd[6]) + uint32(bd[7]) + uint32(bd[8])
+				w := ((sum + 4) >> 3) * 0x01010101
+				binary.LittleEndian.PutUint32(p[0*stride:], w)
+				binary.LittleEndian.PutUint32(p[1*stride:], w)
+				binary.LittleEndian.PutUint32(p[2*stride:], w)
+				binary.LittleEndian.PutUint32(p[3*stride:], w)
+			case modeV:
+				a0 := (uint32(bd[4]) + 2*uint32(bd[5]) + uint32(bd[6]) + 2) >> 2
+				a1 := (uint32(bd[5]) + 2*uint32(bd[6]) + uint32(bd[7]) + 2) >> 2
+				a2 := (uint32(bd[6]) + 2*uint32(bd[7]) + uint32(bd[8]) + 2) >> 2
+				a3 := (uint32(bd[7]) + 2*uint32(bd[8]) + uint32(bd[9]) + 2) >> 2
+				w := a0 | a1<<8 | a2<<16 | a3<<24
+				binary.LittleEndian.PutUint32(p[0*stride:], w)
+				binary.LittleEndian.PutUint32(p[1*stride:], w)
+				binary.LittleEndian.PutUint32(p[2*stride:], w)
+				binary.LittleEndian.PutUint32(p[3*stride:], w)
+			case modeH:
+				r0 := ((uint32(bd[4]) + 2*uint32(bd[3]) + uint32(bd[2]) + 2) >> 2) * 0x01010101
+				r1 := ((uint32(bd[3]) + 2*uint32(bd[2]) + uint32(bd[1]) + 2) >> 2) * 0x01010101
+				r2 := ((uint32(bd[2]) + 2*uint32(bd[1]) + uint32(bd[0]) + 2) >> 2) * 0x01010101
+				r3 := ((uint32(bd[1]) + 3*uint32(bd[0]) + 2) >> 2) * 0x01010101
+				binary.LittleEndian.PutUint32(p[0*stride:], r0)
+				binary.LittleEndian.PutUint32(p[1*stride:], r1)
+				binary.LittleEndian.PutUint32(p[2*stride:], r2)
+				binary.LittleEndian.PutUint32(p[3*stride:], r3)
+			default:
+				dsp.Predict4(p, bd, mode)
 			}
-			*c = block{}
+			bit := uint8(1) << bx
+			if nzRow&bit != 0 {
+				c := &res.coeffs[by][bx]
+				if acRow&bit != 0 {
+					if wideRow&bit != 0 {
+						dsp.InverseDCT(p, c)
+					} else {
+						dsp.InverseDCTFast(p, c)
+					}
+				} else {
+					dsp.AddDC(p, (int(c[0])+4)>>3)
+				}
+				*c = block{}
+			}
+			b.update(i, p)
 		}
-		b.update(i, p)
-	}
-}
-
-// addDC adds v to a 4x4 block, which is what the inverse transform does if only
-// the first coefficient is not zero.
-func addDC(p []byte, v int) {
-	for y := range 4 {
-		row := p[y*stride:][:4]
-		row[0], row[1] = clip8(int(row[0])+v), clip8(int(row[1])+v)
-		row[2], row[3] = clip8(int(row[2])+v), clip8(int(row[3])+v)
 	}
 }

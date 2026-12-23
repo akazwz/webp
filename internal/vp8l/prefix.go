@@ -11,15 +11,21 @@ func (c codeWords) put(w *bitWriter, symbol int) {
 	w.put(v>>16, int(v&0xffff))
 }
 
-// codeLengths computes the lengths of an optimal prefix code of at most limit
-// bits. A lone symbol gets length one.
-func codeLengths(counts []uint32, limit int) []uint8 {
+// codeLengthsInto writes the lengths of an optimal prefix code of at most limit
+// bits into dst (which must have length len(counts)). A lone symbol gets length one.
+func codeLengthsInto(lengths []uint8, counts []uint32, limit int) {
 	type node struct {
 		count       uint64
 		left, right int32
 	}
-	lengths := make([]uint8, len(counts))
-	symbols := make([]uint64, 0, len(counts)) // count and symbol
+	clear(lengths)
+	var symStack [280]uint64
+	var symbols []uint64
+	if len(counts) <= len(symStack) {
+		symbols = symStack[:0]
+	} else {
+		symbols = make([]uint64, 0, len(counts))
+	}
 	for s, n := range counts {
 		if n > 0 {
 			symbols = append(symbols, uint64(n)<<16|uint64(s))
@@ -29,12 +35,21 @@ func codeLengths(counts []uint32, limit int) []uint8 {
 		lengths[symbols[0]&0xffff] = 1
 	}
 	if len(symbols) < 2 {
-		return lengths
+		return
 	}
 	slices.Sort(symbols)
 	n := len(symbols)
-	nodes := make([]node, 2*n-1)
-	depth := make([]uint8, 2*n-1)
+	var nodeStack [560]node
+	var depthStack [560]uint8
+	var nodes []node
+	var depth []uint8
+	if 2*n-1 <= len(nodeStack) {
+		nodes = nodeStack[:2*n-1]
+		depth = depthStack[:2*n-1]
+	} else {
+		nodes = make([]node, 2*n-1)
+		depth = make([]uint8, 2*n-1)
+	}
 	// Raising the smallest counts flattens the tree until it fits.
 	for least := uint64(1); ; least *= 2 {
 		for i, s := range symbols {
@@ -68,12 +83,19 @@ func codeLengths(counts []uint32, limit int) []uint8 {
 	for i, s := range symbols {
 		lengths[s&0xffff] = depth[i]
 	}
+}
+
+// codeLengths computes the lengths of an optimal prefix code of at most limit
+// bits. A lone symbol gets length one.
+func codeLengths(counts []uint32, limit int) []uint8 {
+	lengths := make([]uint8, len(counts))
+	codeLengthsInto(lengths, counts, limit)
 	return lengths
 }
 
-// assignCodes derives the canonical codes. A lone symbol takes no bits.
-func assignCodes(lengths []uint8) codeWords {
-	words := make(codeWords, len(lengths))
+// assignCodesInto writes the canonical codes for lengths into words (which must
+// be zeroed and have length len(lengths)). A lone symbol takes no bits.
+func assignCodesInto(words codeWords, lengths []uint8) {
 	var count, next [maxCodeLength + 2]uint32
 	used := 0
 	for _, n := range lengths {
@@ -83,7 +105,7 @@ func assignCodes(lengths []uint8) codeWords {
 		}
 	}
 	if used < 2 {
-		return words
+		return
 	}
 	for n := 1; n <= maxCodeLength; n++ {
 		next[n+1] = (next[n] + count[n]) << 1
@@ -98,23 +120,35 @@ func assignCodes(lengths []uint8) codeWords {
 			words[s] = reversed<<16 | uint32(n)
 		}
 	}
+}
+
+// assignCodes derives the canonical codes. A lone symbol takes no bits.
+func assignCodes(lengths []uint8) codeWords {
+	words := make(codeWords, len(lengths))
+	assignCodesInto(words, lengths)
 	return words
 }
 
-// smoothCounts evens out counts that are nearly equal, so that code lengths
-// repeat and take less space.
-func smoothCounts(counts []uint32) []uint32 {
+// smoothCountsInto evens out counts that are nearly equal into out (which must
+// have length len(counts)), so that code lengths repeat and take less space.
+func smoothCountsInto(out, counts []uint32) {
+	copy(out, counts)
 	n := len(counts)
 	for n > 0 && counts[n-1] == 0 {
 		n--
 	}
-	out := slices.Clone(counts)
 	if n < 3 {
-		return out
+		return
 	}
 	c := out[:n]
 	// Leave runs alone that are already cheap.
-	keep := make([]bool, n)
+	var keepStack [histCache + 1<<maxCacheBits]bool
+	var keep []bool
+	if n <= len(keepStack) {
+		keep = keepStack[:n]
+	} else {
+		keep = make([]bool, n)
+	}
 	for i := 0; i < n; {
 		j := i + 1
 		for j < n && c[j] == c[i] {
@@ -156,11 +190,27 @@ func smoothCounts(counts []uint32) []uint32 {
 			}
 		}
 	}
-	return out
 }
 
-// putCode writes a prefix code for the counted symbols and returns it.
-func putCode(w *bitWriter, counts []uint32) codeWords {
+// preparedCode holds the precomputed representation of a prefix code so that
+// multiple Huffman groups can be built in parallel before writing sequentially.
+type preparedCode struct {
+	simple bool
+	n      int
+	used   [2]int
+	runs   []lengthRun
+	words  codeWords
+}
+
+func prepareCode(counts []uint32) preparedCode {
+	return prepareCodeOpt(counts, true)
+}
+
+func prepareCodeFast(counts []uint32) preparedCode {
+	return prepareCodeOpt(counts, false)
+}
+
+func prepareCodeOpt(counts []uint32, trySmooth bool) preparedCode {
 	var used [2]int
 	n := 0
 	for s, c := range counts {
@@ -172,49 +222,95 @@ func putCode(w *bitWriter, counts []uint32) codeWords {
 		}
 	}
 	if n <= 2 && used[0] < 256 && used[1] < 256 {
-		w.put(1, 1)
-		w.putBool(n == 2)
-		if used[0] < 2 {
-			w.put(uint32(used[0])<<1, 2)
+		var lenStack [histCache + 1<<maxCacheBits]uint8
+		var lengths []uint8
+		if len(counts) <= len(lenStack) {
+			lengths = lenStack[:len(counts)]
 		} else {
-			w.put(uint32(used[0])<<1|1, 9)
+			lengths = make([]uint8, len(counts))
 		}
-		lengths := make([]uint8, len(counts))
 		if n > 0 {
 			lengths[used[0]] = 1
 		}
 		if n == 2 {
-			w.put(uint32(used[1]), 8)
 			lengths[used[1]] = 1
 		}
-		return assignCodes(lengths)
+		return preparedCode{simple: true, n: n, used: used, words: assignCodes(lengths)}
+	}
+	var lenBuf0, lenBuf1 [histCache + 1<<maxCacheBits]uint8
+	var l0, l1 []uint8
+	if len(counts) <= len(lenBuf0) {
+		l0, l1 = lenBuf0[:len(counts)], lenBuf1[:len(counts)]
+	} else {
+		l0, l1 = make([]uint8, len(counts)), make([]uint8, len(counts))
+	}
+	if !trySmooth {
+		codeLengthsInto(l0, counts, maxCodeLength)
+		return preparedCode{runs: lengthRuns(l0), words: assignCodes(l0)}
 	}
 
-	// Smoothing the counts pays off only sometimes.
-	var best []uint8
-	var bestRuns []lengthRun
+	var smoothStack [histCache + 1<<maxCacheBits]uint32
+	var smoothed []uint32
+	if len(counts) <= len(smoothStack) {
+		smoothed = smoothStack[:len(counts)]
+	} else {
+		smoothed = make([]uint32, len(counts))
+	}
+	smoothCountsInto(smoothed, counts)
+
+	var runStack0, runStack1 [histCache + 1<<maxCacheBits]lengthRun
+	var hLen [19]uint8
+	cands := [2][]uint32{counts, smoothed}
+	lenDsts := [2][]uint8{l0, l1}
+	runDsts := [2][]lengthRun{runStack0[:0], runStack1[:0]}
+	bestIdx := 0
 	bestSize := 0
-	for i, c := range [2][]uint32{counts, smoothCounts(counts)} {
-		lengths := codeLengths(c, maxCodeLength)
-		runs := lengthRuns(lengths)
+	var bestRuns []lengthRun
+	for i, c := range cands {
+		codeLengthsInto(lenDsts[i], c, maxCodeLength)
+		runs := lengthRunsInto(runDsts[i], lenDsts[i])
 		size := 0
 		var h [19]uint32
 		for _, r := range runs {
 			h[r.symbol]++
 			size += r.extraBits()
 		}
-		for s, n := range codeLengths(h[:], 7) {
-			size += int(h[s]) * int(n)
+		codeLengthsInto(hLen[:], h[:], 7)
+		for s, ln := range hLen {
+			size += int(h[s]) * int(ln)
 		}
-		for s, n := range lengths {
-			size += int(counts[s]) * int(n)
+		for s, ln := range lenDsts[i] {
+			size += int(counts[s]) * int(ln)
 		}
 		if i == 0 || size < bestSize {
-			best, bestRuns, bestSize = lengths, runs, size
+			bestIdx, bestRuns, bestSize = i, runs, size
 		}
 	}
-	putLengths(w, bestRuns)
-	return assignCodes(best)
+	return preparedCode{runs: slices.Clone(bestRuns), words: assignCodes(lenDsts[bestIdx])}
+}
+
+func (p *preparedCode) write(w *bitWriter) codeWords {
+	if p.simple {
+		w.put(1, 1)
+		w.putBool(p.n == 2)
+		if p.used[0] < 2 {
+			w.put(uint32(p.used[0])<<1, 2)
+		} else {
+			w.put(uint32(p.used[0])<<1|1, 9)
+		}
+		if p.n == 2 {
+			w.put(uint32(p.used[1]), 8)
+		}
+		return p.words
+	}
+	putLengths(w, p.runs)
+	return p.words
+}
+
+// putCode writes a prefix code for the counted symbols and returns it.
+func putCode(w *bitWriter, counts []uint32) codeWords {
+	p := prepareCode(counts)
+	return p.write(w)
 }
 
 // A lengthRun is a symbol of the code that stores code lengths.
@@ -234,11 +330,14 @@ func (r lengthRun) extraBits() int {
 
 // lengthRuns run-length encodes lengths, dropping trailing zeros.
 func lengthRuns(lengths []uint8) []lengthRun {
+	return lengthRunsInto(nil, lengths)
+}
+
+func lengthRunsInto(runs []lengthRun, lengths []uint8) []lengthRun {
 	n := len(lengths)
 	for n > 0 && lengths[n-1] == 0 {
 		n--
 	}
-	var runs []lengthRun
 	previous := uint8(8)
 	for i := 0; i < n; {
 		v := lengths[i]
@@ -282,8 +381,11 @@ func putLengths(w *bitWriter, runs []lengthRun) {
 	for _, r := range runs {
 		h[r.symbol]++
 	}
-	lengths := codeLengths(h[:], 7)
-	words := assignCodes(lengths)
+	var lengths [19]uint8
+	codeLengthsInto(lengths[:], h[:], 7)
+	var words [19]uint32
+	assignCodesInto(words[:], lengths[:])
+	cw := codeWords(words[:])
 	n := 19
 	for n > 4 && lengths[codeLengthOrder[n-1]] == 0 {
 		n--
@@ -303,7 +405,7 @@ func putLengths(w *bitWriter, runs []lengthRun) {
 	w.put(uint32(size/2-1), 3)
 	w.put(v, size)
 	for _, r := range runs {
-		words.put(w, int(r.symbol))
+		cw.put(w, int(r.symbol))
 		w.put(uint32(r.extra), r.extraBits())
 	}
 }

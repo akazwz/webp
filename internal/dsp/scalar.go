@@ -6,6 +6,12 @@ func forwardDCT4Scalar(src, pred []byte, out *[4]Block) {
 	}
 }
 
+func forwardDCT2Scalar(src, pred []byte, out *[2]Block) {
+	for b := range out {
+		forwardDCTScalar(src[4*b:], pred[4*b:], &out[b])
+	}
+}
+
 func forwardDCTScalar(src, pred []byte, out *Block) {
 	var t [16]int32
 	for i := 0; i < 4; i++ {
@@ -42,6 +48,37 @@ func inverseDCT4Scalar(pred []byte, in *[4]Block, dst []byte) {
 	}
 }
 
+func inverseDCT2Scalar(pred []byte, in *[2]Block, dst []byte) {
+	for b := range in {
+		inverseDCTScalar(pred[4*b:], &in[b], dst[4*b:])
+	}
+}
+
+func addDC4Scalar(pred []byte, dc *[4]int16, dst []byte) {
+	for b := range dc {
+		v := (int32(dc[b]) + 4) >> 3
+		p, o := pred[4*b:], dst[4*b:]
+		for y := range 4 {
+			pr, or := p[y*Stride:][:4], o[y*Stride:][:4]
+			or[0] = clip8(int32(pr[0]) + v)
+			or[1] = clip8(int32(pr[1]) + v)
+			or[2] = clip8(int32(pr[2]) + v)
+			or[3] = clip8(int32(pr[3]) + v)
+		}
+	}
+}
+
+func addDCScalar(p []byte, v int) {
+	dv := int32(v)
+	for y := range 4 {
+		r := p[y*Stride:][:4]
+		r[0] = clip8(int32(r[0]) + dv)
+		r[1] = clip8(int32(r[1]) + dv)
+		r[2] = clip8(int32(r[2]) + dv)
+		r[3] = clip8(int32(r[3]) + dv)
+	}
+}
+
 // The inverse transform multiplies by sqrt(2)*cos(pi/8) and sqrt(2)*sin(pi/8)
 // in 16-bit fixed point.
 func mulCos(a int32) int32 { return (a*20091)>>16 + a }
@@ -75,13 +112,19 @@ func inverseDCTScalar(pred []byte, in *Block, dst []byte) {
 
 func quantize4Scalar(coeffs, levels *[4]Block, m *Matrix) (nonZero uint64) {
 	for b := range coeffs {
-		nonZero |= uint64(Quantize(&coeffs[b], &levels[b], m)) << (16 * b)
+		nonZero |= uint64(quantizeScalar(&coeffs[b], &levels[b], m)) << (16 * b)
 	}
 	return nonZero
 }
 
-// Quantize is Quantize4 for a single block.
-func Quantize(in, out *Block, m *Matrix) (nonZero uint16) {
+func quantize2Scalar(coeffs, levels *[2]Block, m *Matrix) (nonZero uint32) {
+	for b := range coeffs {
+		nonZero |= uint32(quantizeScalar(&coeffs[b], &levels[b], m)) << (16 * b)
+	}
+	return nonZero
+}
+
+func quantizeScalar(in, out *Block, m *Matrix) (nonZero uint16) {
 	for n, j := range zigzag {
 		j &= 15
 		v := int32(in[j])
@@ -99,6 +142,28 @@ func Quantize(in, out *Block, m *Matrix) (nonZero uint16) {
 }
 
 func texture4Scalar(p []byte, out *[4]int32) {
+	for b := range out {
+		out[b] = textureScalar(p[4*b:])
+	}
+}
+
+func texture4ACScalar(p []byte, out *[4]int32) int32 {
+	var ac int32
+	for b := range out {
+		t := textureScalar(p[4*b:])
+		out[b] = t
+		var s int32
+		pb := p[4*b:]
+		for y := range 4 {
+			r := pb[y*Stride:][:4]
+			s += int32(r[0]) + int32(r[1]) + int32(r[2]) + int32(r[3])
+		}
+		ac += t - 38*s
+	}
+	return ac
+}
+
+func texture2Scalar(p []byte, out *[2]int32) {
 	for b := range out {
 		out[b] = textureScalar(p[4*b:])
 	}
@@ -150,6 +215,37 @@ func sse4Scalar(a, b []byte, out *[4]int32) {
 			out[x>>2] += d * d
 		}
 	}
+}
+
+func sse2Scalar(a, b []byte, out *[2]int32) {
+	*out = [2]int32{}
+	for y := 0; y < 4; y++ {
+		p, q := a[y*Stride:][:8], b[y*Stride:][:8]
+		for x, v := range p {
+			d := int32(v) - int32(q[x])
+			out[x>>2] += d * d
+		}
+	}
+}
+
+func rgbaToYUV420Scalar(y0, y1, u, v, r0, r1 []byte) bool {
+	const roundC = 128<<18 + 1<<17
+	opaque := byte(0xff)
+	for x := range u {
+		a := r0[8*x:][:8]
+		b := r1[8*x:][:8]
+		opaque &= a[3] & a[7] & b[3] & b[7]
+		y0[2*x] = byte((16839*uint32(a[0]) + 33059*uint32(a[1]) + 6420*uint32(a[2]) + 16<<16 + 1<<15) >> 16)
+		y0[2*x+1] = byte((16839*uint32(a[4]) + 33059*uint32(a[5]) + 6420*uint32(a[6]) + 16<<16 + 1<<15) >> 16)
+		y1[2*x] = byte((16839*uint32(b[0]) + 33059*uint32(b[1]) + 6420*uint32(b[2]) + 16<<16 + 1<<15) >> 16)
+		y1[2*x+1] = byte((16839*uint32(b[4]) + 33059*uint32(b[5]) + 6420*uint32(b[6]) + 16<<16 + 1<<15) >> 16)
+		r := int32(a[0]) + int32(a[4]) + int32(b[0]) + int32(b[4])
+		g := int32(a[1]) + int32(a[5]) + int32(b[1]) + int32(b[5])
+		bl := int32(a[2]) + int32(a[6]) + int32(b[2]) + int32(b[6])
+		u[x] = byte((-9719*r - 19081*g + 28800*bl + roundC) >> 18)
+		v[x] = byte((28800*r - 24116*g - 4684*bl + roundC) >> 18)
+	}
+	return opaque == 0xff
 }
 
 func absDiff(a, b byte) int32 {

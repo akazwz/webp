@@ -76,21 +76,27 @@ type i4Border [16 + 1 + 16 + 4 + 3]byte
 // above the next macroblock default to the last one above this one. The last
 // three bytes are padding.
 func (b *i4Border) init(top, left []byte, corner byte) {
-	for i := range 16 {
-		b[i] = 129
-		if left != nil {
-			b[i] = left[15-i]
-		}
+	if left != nil {
+		l := (*[16]byte)(left)
+		b[0], b[1], b[2], b[3] = l[15], l[14], l[13], l[12]
+		b[4], b[5], b[6], b[7] = l[11], l[10], l[9], l[8]
+		b[8], b[9], b[10], b[11] = l[7], l[6], l[5], l[4]
+		b[12], b[13], b[14], b[15] = l[3], l[2], l[1], l[0]
+	} else {
+		const fill129 = uint64(129) * 0x0101010101010101
+		binary.LittleEndian.PutUint64(b[0:8], fill129)
+		binary.LittleEndian.PutUint64(b[8:16], fill129)
 	}
 	b[16] = corner
-	for i := 17; i < len(b); i++ {
-		b[i] = 127
-	}
 	if top != nil {
-		copy(b[17:33], top)
-		for i := 33; i < len(b); i++ {
-			b[i] = top[15]
-		}
+		*(*[16]byte)(b[17:33]) = *(*[16]byte)(top)
+		v := top[15]
+		b[33], b[34], b[35], b[36], b[37], b[38], b[39] = v, v, v, v, v, v, v
+	} else {
+		const fill127 = uint64(127) * 0x0101010101010101
+		binary.LittleEndian.PutUint64(b[17:25], fill127)
+		binary.LittleEndian.PutUint64(b[25:33], fill127)
+		b[33], b[34], b[35], b[36], b[37], b[38], b[39] = 127, 127, 127, 127, 127, 127, 127
 	}
 }
 
@@ -102,12 +108,12 @@ func (b *i4Border) block(i int) *[16]byte {
 // update replaces the samples around block i by those inside.
 func (b *i4Border) update(i int, rec []byte) {
 	t := b[13+4*(i&3)-4*(i>>2):]
-	copy(t[:4], rec[3*stride:])
+	*(*[4]byte)(t) = *(*[4]byte)(rec[3*stride:])
 	if i&3 != 3 {
 		t[4], t[5], t[6] = rec[2*stride+3], rec[stride+3], rec[3]
 	} else {
 		// The rows below use the same samples to the upper right.
-		copy(t[4:8], t[8:12])
+		*(*[4]byte)(t[4:]) = *(*[4]byte)(t[8:])
 	}
 }
 

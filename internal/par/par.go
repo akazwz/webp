@@ -27,14 +27,19 @@ func Each(workers, n int, start func() func(i int)) {
 	}
 	var next atomic.Int64
 	var group Group
-	for range workers {
-		group.Go(func() {
-			f := start()
-			for i := int(next.Add(1)) - 1; i < n; i = int(next.Add(1)) - 1 {
-				f(i)
-			}
-		})
+	run := func() {
+		f := start()
+		for i := int(next.Add(1)) - 1; i < n; i = int(next.Add(1)) - 1 {
+			f(i)
+		}
 	}
+	for range workers - 1 {
+		group.Go(run)
+	}
+	func() {
+		defer group.Catch()
+		run()
+	}()
 	group.Wait()
 }
 
@@ -74,6 +79,44 @@ func (g *Group) Wait() {
 	}
 }
 
+type gridRow struct {
+	done    atomic.Int32
+	waiting atomic.Int32
+	ch      chan struct{}
+	_       [112]byte
+}
+
+func (r *gridRow) publish(step int32) {
+	r.done.Store(step)
+	if r.waiting.Load() != 0 && r.waiting.Swap(0) != 0 {
+		select {
+		case r.ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (r *gridRow) wait(need int32) {
+	if r.done.Load() >= need {
+		return
+	}
+	for range 32 {
+		if r.done.Load() >= need {
+			return
+		}
+	}
+	for {
+		r.waiting.Store(1)
+		if r.done.Load() >= need {
+			return
+		}
+		<-r.ch
+		if r.done.Load() >= need {
+			return
+		}
+	}
+}
+
 // Grid handles steps of rows, where a step depends on the one before in its row
 // and on the same step of the row above. Each of up to the given number of
 // goroutines calls start once and passes rows to the function it returns. That
@@ -87,22 +130,26 @@ func Grid(workers, rows, steps int, start func() func(row int, wait func())) {
 		})
 		return
 	}
-	finished := make([]chan struct{}, rows)
-	for i := range finished {
-		finished[i] = make(chan struct{}, steps)
+	progress := make([]gridRow, rows)
+	for i := range progress {
+		progress[i].done.Store(-1)
+		progress[i].ch = make(chan struct{}, 1)
 	}
 	Each(workers, rows, func() func(int) {
 		f := start()
 		return func(row int) {
-			defer close(finished[row]) // the last step, or all after a panic
-			first := true
+			defer func() {
+				progress[row].done.Store(int32(steps))
+				close(progress[row].ch)
+			}()
+			step := int32(-1)
 			f(row, func() {
-				if !first {
-					finished[row] <- struct{}{}
+				if step >= 0 {
+					progress[row].publish(step)
 				}
-				first = false
+				step++
 				if row > 0 {
-					<-finished[row-1]
+					progress[row-1].wait(step)
 				}
 			})
 		}

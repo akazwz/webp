@@ -28,6 +28,19 @@ func newSimdSmoother(b u8x16) simdSmoother {
 	return simdSmoother{x.Average(y), y.Average(down)}
 }
 
+func newSimdThree(b u8x16) u8x16 {
+	k := &smootherConsts
+	x := lookup(b, archsimd.LoadUint8x16Array(&k.x))
+	y := lookup(b, archsimd.LoadUint8x16Array(&k.y))
+	z := lookup(b, archsimd.LoadUint8x16Array(&k.z))
+	down := x.Average(z).Sub(x.Xor(z).And(archsimd.LoadUint8x16Array(&k.one)))
+	return y.Average(down)
+}
+
+func lookupThree(three u8x16, mode int) u8x16 {
+	return lookup(three, archsimd.LoadUint8x16Array(&simdIndex[mode].three))
+}
+
 // simdIndex splits smootherIndex into indices for the two vectors.
 var simdIndex = func() (t [numModes]struct{ two, three [16]uint8 }) {
 	for mode := range t {
@@ -139,8 +152,22 @@ func load4x4(p []byte) u8x16 {
 func predictAll4SIMD(dst []byte, border *[16]byte) {
 	b := archsimd.LoadUint8x16Array(border)
 	s := newSimdSmoother(b)
-	storeBlocks(dst, predictDC(border), predictTM(b), s.predict(modeV), s.predict(modeH))
-	storeBlocks(dst[16:], s.predict(modeRD), s.predict(modeVR), s.predict(modeLD), s.predict(modeVL))
+	storeBlocks(dst, predictDC(border), predictTM(b), lookupThree(s.three, modeV), lookupThree(s.three, modeH))
+	storeBlocks(dst[16:], lookupThree(s.three, modeRD), s.predict(modeVR), lookupThree(s.three, modeLD), s.predict(modeVL))
+	hd, hu := s.predict(modeHD), s.predict(modeHU)
+	storeBlocks(dst[4*Stride:], hd, hu, hd, hu)
+}
+
+func predictBasic4SIMD(dst []byte, border *[16]byte) {
+	b := archsimd.LoadUint8x16Array(border)
+	three := newSimdThree(b)
+	storeBlocks(dst, predictDC(border), predictTM(b), lookupThree(three, modeV), lookupThree(three, modeH))
+}
+
+func predictDiag4SIMD(dst []byte, border *[16]byte) {
+	b := archsimd.LoadUint8x16Array(border)
+	s := newSimdSmoother(b)
+	storeBlocks(dst[16:], lookupThree(s.three, modeRD), s.predict(modeVR), lookupThree(s.three, modeLD), s.predict(modeVL))
 	hd, hu := s.predict(modeHD), s.predict(modeHU)
 	storeBlocks(dst[4*Stride:], hd, hu, hd, hu)
 }

@@ -1,15 +1,13 @@
 package vp8l
 
 import (
-	"slices"
-
 	"github.com/akazwz/webp/internal/par"
 )
 
 // cluster groups the histograms of image regions so that sharing prefix codes
 // saves more than it costs. It returns the merged histograms and the index of
 // the one for each region.
-func cluster(regions []*histogram, cacheBits int) ([]*histogram, []uint32) {
+func cluster(regions []*histogram, cacheBits, maxGroups int, skipMergeBest, refine bool) ([]*histogram, []uint32) {
 	used := make([]*histogram, 0, len(regions))
 	forEachBatch(len(regions), func(from, to int) {
 		for _, h := range regions[from:to] {
@@ -24,53 +22,104 @@ func cluster(regions []*histogram, cacheBits int) ([]*histogram, []uint32) {
 	if len(used) == 0 {
 		used = regions[:1]
 	}
-	groups := coarse(used)
-	groups = mergeRandomly(groups)
-	groups = mergeBest(groups)
+	groups, coarseBuf, coarseHistBuf, coarseSymBuf := coarse(used)
+	defer func() {
+		releaseUint32s(coarseBuf)
+		releaseHistograms(coarseHistBuf)
+		releaseSymbols(coarseSymBuf)
+	}()
+	groups = mergeRandomly(groups, maxGroups)
+	if !skipMergeBest {
+		groups = mergeBest(groups, maxGroups)
+	}
 
-	// Assign each region to the group that suits it best.
-	index := make([]uint32, len(regions))
-	merged := make([]*histogram, len(groups))
-	for i := range merged {
-		merged[i] = newHistogram(cacheBits)
-	}
-	forEachBatch(len(regions), func(from, to int) {
-		for i := from; i < to; i++ {
-			h := regions[i]
-			best := float32(maxCost)
-			if i > from { // likely the same as its neighbor
-				index[i] = index[i-1]
-				if h.empty() {
-					continue
+	assign := func(centroids []*histogram, hint []uint32) ([]*histogram, []uint32) {
+		index := make([]uint32, len(regions))
+		merged := make([]*histogram, len(centroids))
+		for i := range merged {
+			merged[i] = newHistogram(cacheBits)
+		}
+		forEachBatch(len(regions), func(from, to int) {
+			for i := from; i < to; i++ {
+				h := regions[i]
+				best := float32(maxCost)
+				skip := -1
+				if hint != nil {
+					prev := hint[i]
+					index[i] = prev
+					if h.empty() {
+						continue
+					}
+					g := centroids[prev]
+					best = h.mergedCost(g, maxCost) - g.cost
+					skip = int(prev)
+				} else if i > from { // likely the same as its neighbor
+					prev := index[i-1]
+					index[i] = prev
+					if h.empty() {
+						continue
+					}
+					g := centroids[prev]
+					best = h.mergedCost(g, maxCost) - g.cost
+					skip = int(prev)
 				}
-				g := groups[index[i]]
-				best = h.mergedCost(g, maxCost) - g.cost
+				for k, g := range centroids {
+					if k == skip {
+						continue
+					}
+					if c := h.mergedCost(g, best+g.cost) - g.cost; c < best {
+						best = c
+						index[i] = uint32(k)
+					}
+				}
 			}
-			for k, g := range groups {
-				if c := h.mergedCost(g, best+g.cost) - g.cost; c < best {
-					best = c
-					index[i] = uint32(k)
-				}
+		})
+		for i, h := range regions {
+			merged[index[i]].merge(h)
+		}
+		// Drop groups that lost all their regions.
+		members := make([]int, len(centroids))
+		for _, k := range index {
+			members[k]++
+		}
+		kept := merged[:0]
+		for k, n := range members {
+			if n > 0 {
+				members[k] = len(kept)
+				kept = append(kept, merged[k])
 			}
 		}
-	})
-	for i, h := range regions {
-		merged[index[i]].merge(h)
-	}
-	// Drop groups that lost all their regions.
-	members := make([]int, len(groups))
-	for _, k := range index {
-		members[k]++
-	}
-	kept := merged[:0]
-	for k, n := range members {
-		if n > 0 {
-			members[k] = len(kept)
-			kept = append(kept, merged[k])
+		for i, k := range index {
+			index[i] = uint32(members[k])
 		}
+		return kept, index
 	}
-	for i, k := range index {
-		index[i] = uint32(members[k])
+
+	kept, index := assign(groups, nil)
+	if refine && len(kept) > 1 {
+		forEachBatch(len(kept), func(from, to int) {
+			for _, g := range kept[from:to] {
+				g.updateCost()
+			}
+		})
+		oldCost := float32(0)
+		for _, g := range kept {
+			oldCost += g.cost
+		}
+		// One k-means reassignment pass on updated centroids.
+		kept2, index2 := assign(kept, index)
+		forEachBatch(len(kept2), func(from, to int) {
+			for _, g := range kept2[from:to] {
+				g.updateCost()
+			}
+		})
+		newCost := float32(0)
+		for _, g := range kept2 {
+			newCost += g.cost
+		}
+		if newCost < oldCost {
+			return kept2, index2
+		}
 	}
 	return kept, index
 }
@@ -86,13 +135,35 @@ func forEachBatch(n int, f func(from, to int)) {
 }
 
 // coarse merges regions with similar costs per channel. The input histograms
-// stay intact.
-func coarse(regions []*histogram) []*histogram {
+// stay intact. Returned histograms share pooled counts, histogram, and symbol arenas.
+func coarse(regions []*histogram) ([]*histogram, *[]uint32, *[]histogram, *[]symbolCount) {
+	hsize := len(regions[0].counts)
+	arenaBuf := acquireUint32s(len(regions) * hsize)
+	countsArena := *arenaBuf
+	histArenaBuf := acquireHistograms(len(regions))
+	histBuf := *histArenaBuf
+	symPerGroup := min(hsize, 512)
+	symArenaBuf := acquireSymbols(len(regions) * symPerGroup)
+	symArena := *symArenaBuf
+	nextHist := 0
 	clone := func(h *histogram) *histogram {
-		c := *h
-		c.counts = slices.Clone(h.counts)
-		c.symbols = slices.Clone(h.symbols)
-		return &c
+		c := &histBuf[nextHist]
+		*c = *h
+		dst := countsArena[nextHist*hsize : (nextHist+1)*hsize]
+		copy(dst, h.counts)
+		c.counts = dst
+		ns := len(h.symbols)
+		if ns <= symPerGroup {
+			sdst := symArena[nextHist*symPerGroup : nextHist*symPerGroup+ns : (nextHist+1)*symPerGroup]
+			copy(sdst, h.symbols)
+			c.symbols = sdst
+		} else {
+			sdst := make([]symbolCount, ns, min(hsize, ns*2))
+			copy(sdst, h.symbols)
+			c.symbols = sdst
+		}
+		nextHist++
+		return c
 	}
 	const bins = 4
 	if len(regions) <= 2*bins*bins*bins {
@@ -100,7 +171,7 @@ func coarse(regions []*histogram) []*histogram {
 		for i, h := range regions {
 			out[i] = clone(h)
 		}
-		return out
+		return out, arenaBuf, histArenaBuf, symArenaBuf
 	}
 	channels := [3]int{0, 1, 4}
 	var lo, hi [3]float32
@@ -110,7 +181,7 @@ func coarse(regions []*histogram) []*histogram {
 			lo[k], hi[k] = min(lo[k], h.parts[c]), max(hi[k], h.parts[c])
 		}
 	}
-	var out []*histogram
+	out := make([]*histogram, 0, len(regions))
 	slots := make([]*histogram, bins*bins*bins)
 	for _, h := range regions {
 		bin := 0
@@ -135,21 +206,19 @@ func coarse(regions []*histogram) []*histogram {
 		slots[bin] = g
 		out = append(out, g)
 	}
-	return out
+	return out, arenaBuf, histArenaBuf, symArenaBuf
 }
-
-const maxExhaustive = 100 // groups for which all pairs are compared
 
 // mergeRandomly reduces the number of groups by merging the best of a few
 // randomly chosen pairs at a time.
-func mergeRandomly(groups []*histogram) []*histogram {
+func mergeRandomly(groups []*histogram, maxGroups int) []*histogram {
 	seed := uint32(1)
 	random := func(n int) int {
 		seed = seed*48271 + 11
 		return int(uint64(seed) * uint64(n) >> 32)
 	}
 	failures := 0
-	for len(groups) > maxExhaustive && failures < len(groups)/2 {
+	for len(groups) > maxGroups && failures < len(groups)/2 {
 		bestA, bestB, bestSaving := 0, 0, float32(0)
 		for range len(groups) / 2 {
 			a, b := random(len(groups)), random(len(groups)-1)
@@ -176,34 +245,47 @@ func mergeRandomly(groups []*histogram) []*histogram {
 }
 
 // mergeBest repeatedly merges the pair of groups that saves most.
-func mergeBest(groups []*histogram) []*histogram {
+func mergeBest(groups []*histogram, maxGroups int) []*histogram {
 	n := len(groups)
-	if n > 4*maxExhaustive {
+	if n > min(4*maxGroups, 192) || n < 2 {
 		return groups
 	}
 	savings := make([]float32, n*n) // for a < b
-	compare := func(a, b int) {
+	bestPartner := make([]int, n)
+	bestGain := make([]float32, n)
+	compare := func(a, b int) float32 {
 		if a > b {
 			a, b = b, a
 		}
 		sum := groups[a].cost + groups[b].cost
-		savings[a*n+b] = sum - groups[a].mergedCost(groups[b], sum)
+		s := sum - groups[a].mergedCost(groups[b], sum)
+		savings[a*n+b] = s
+		return s
 	}
-	par.Do(par.Workers(n/16), n, func(a int) {
+	par.Do(par.Workers(n/8), n, func(a int) {
+		bp, bg := -1, float32(0)
 		for b := a + 1; b < n; b++ {
-			compare(a, b)
+			if s := compare(a, b); s > bg {
+				bp, bg = b, s
+			}
 		}
+		bestPartner[a], bestGain[a] = bp, bg
 	})
+	recomputeRow := func(a int) {
+		bp, bg := -1, float32(0)
+		row := savings[a*n : (a+1)*n]
+		for b := a + 1; b < n; b++ {
+			if groups[b] != nil && row[b] > bg {
+				bp, bg = b, row[b]
+			}
+		}
+		bestPartner[a], bestGain[a] = bp, bg
+	}
 	for {
 		bestA, bestB, best := 0, 0, float32(0)
 		for a, g := range groups {
-			if g == nil {
-				continue
-			}
-			for b := a + 1; b < n; b++ {
-				if groups[b] != nil && savings[a*n+b] > best {
-					bestA, bestB, best = a, b, savings[a*n+b]
-				}
+			if g != nil && bestGain[a] > best {
+				bestA, bestB, best = a, bestPartner[a], bestGain[a]
 			}
 		}
 		if best <= 0 {
@@ -212,9 +294,24 @@ func mergeBest(groups []*histogram) []*histogram {
 		groups[bestA].merge(groups[bestB])
 		groups[bestA].updateCost()
 		groups[bestB] = nil
+		bestGain[bestB] = 0
 		for k, g := range groups {
-			if g != nil && k != bestA {
-				compare(bestA, k)
+			if g == nil || k == bestA {
+				continue
+			}
+			s := compare(bestA, k)
+			if k < bestA {
+				if bestPartner[k] == bestA || bestPartner[k] == bestB {
+					recomputeRow(k)
+				} else if s > bestGain[k] {
+					bestPartner[k], bestGain[k] = bestA, s
+				}
+			}
+		}
+		recomputeRow(bestA)
+		for k := 0; k < bestB; k++ {
+			if groups[k] != nil && bestPartner[k] == bestB {
+				recomputeRow(k)
 			}
 		}
 	}

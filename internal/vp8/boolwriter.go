@@ -18,6 +18,17 @@ func newBoolWriter(capacity int) *boolWriter {
 	return &boolWriter{buf: make([]byte, 0, capacity), size: 255}
 }
 
+func (w *boolWriter) reset(capacity int) {
+	if cap(w.buf) < capacity {
+		w.buf = make([]byte, 0, capacity)
+	} else {
+		w.buf = w.buf[:0]
+	}
+	w.low = 0
+	w.size = 255
+	w.count = 0
+}
+
 // put codes bit, which is zero with probability prob/256.
 func (w *boolWriter) put(bit bool, prob uint8) {
 	split := 1 + (w.size-1)*uint32(prob)>>8
@@ -27,7 +38,7 @@ func (w *boolWriter) put(bit bool, prob uint8) {
 	} else {
 		w.size = split
 	}
-	shift := uint(bits.LeadingZeros8(uint8(w.size)))
+	shift := uint(bits.LeadingZeros32(w.size)-24) & 7
 	w.size <<= shift
 	w.low <<= shift
 	w.count += shift
@@ -36,39 +47,77 @@ func (w *boolWriter) put(bit bool, prob uint8) {
 	}
 }
 
+//go:noinline
+func flushTokensSlow(buf []byte, v uint64) []byte {
+	if v>>48 != 0 {
+		i := len(buf) - 1
+		for ; buf[i] == 0xff; i-- {
+			buf[i] = 0
+		}
+		buf[i]++
+	}
+	return append(buf, byte(v>>40), byte(v>>32), byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
+}
+
 // putTokens codes a sequence of tokens (see tokens.go).
 func (w *boolWriter) putTokens(tokens []uint16, probs *[numTokenIDs]uint8) {
-	low, size, count := w.low, w.size, w.count
+	if len(tokens) == 0 {
+		return
+	}
+	_ = probs[0]
+	low, rng, count := w.low, w.size-1, w.count
+	buf := w.buf
+	n := len(buf)
+	if cap(buf)-n < len(tokens)/4+16 {
+		grown := make([]byte, n, max(cap(buf)*2, n+len(tokens)/4+64))
+		copy(grown, buf)
+		buf = grown
+	}
+	dst := buf[:cap(buf)]
+	limit := len(dst) - 8
 	for _, t := range tokens {
-		split := 1 + (size-1)*uint32(probs[(t>>1)&(numTokenIDs-1)])>>8
-		// one is all ones if the bit is set.
-		one := -uint32(t & 1)
-		low += uint64(split & one)
-		size = split + (size-2*split)&one
-		var shift int
-		size, shift = normalize(size)
+		split := (rng * uint32(probs[(t>>1)&(numTokenIDs-1)])) >> 8
+		s0 := split + 1
+		s1 := rng - split
+		ns := s0
+		add := uint64(0)
+		if t&1 != 0 {
+			ns = s1
+			add = uint64(s0)
+		}
+		low += add
+		shift := uint(bits.LeadingZeros32(ns)) & 7
+		rng = ns<<shift - 1
 		low <<= shift
-		count += uint(shift)
+		count += shift
 		if count >= 48 {
-			w.low, w.count = low, count
-			w.flush()
-			low, count = w.low, w.count
+			s := (count - 40) & 63
+			v := low >> s
+			low &= 1<<s - 1
+			count -= 48
+			if v>>48 == 0 && n <= limit {
+				binary.BigEndian.PutUint64(dst[n:], v<<16)
+				n += 6
+			} else {
+				buf = flushTokensSlow(dst[:n], v)
+				n = len(buf)
+				dst = buf[:cap(buf)]
+				limit = len(dst) - 8
+			}
 		}
 	}
-	w.low, w.size, w.count = low, size, count
+	w.buf, w.low, w.size, w.count = dst[:n], low, rng+1, count
 }
 
 func (w *boolWriter) flush() {
-	shift := w.count - 40
+	shift := (w.count - 40) & 63
 	v := w.low >> shift
 	w.low &= 1<<shift - 1
 	w.count -= 48
 	if v>>48 != 0 {
 		w.carry()
 	}
-	var b [8]byte
-	binary.BigEndian.PutUint64(b[:], v<<16)
-	w.buf = append(w.buf, b[:6]...)
+	w.buf = append(w.buf, byte(v>>40), byte(v>>32), byte(v>>24), byte(v>>16), byte(v>>8), byte(v))
 }
 
 func (w *boolWriter) carry() {
