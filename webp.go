@@ -522,6 +522,7 @@ func readChunks(chunks *chunkReader, mode readMode) (*file, error) {
 		return nil, FormatError("wrong size of VP8X chunk")
 	}
 	f.width, f.height = uint24(x[4:])+1, uint24(x[7:])+1
+	chunks.padded = true
 	if x[0]&flagAnimation == 0 {
 		if id, size, err = chunks.next(); err != nil {
 			return nil, err
@@ -660,6 +661,9 @@ func (f *frame) read(chunks *chunkReader, id string, size int64, mode readMode) 
 type chunkReader struct {
 	r         io.Reader
 	remaining int64
+	// Whether the padding of the last chunk must fit as well. As in libwebp,
+	// that goes for files with a VP8X chunk.
+	padded bool
 }
 
 const errKind = FormatError("unknown kind of image")
@@ -683,7 +687,8 @@ func (c *chunkReader) next() (id string, size int64, err error) {
 		return "", 0, unexpected(err)
 	}
 	size = int64(binary.LittleEndian.Uint32(h[4:]))
-	if c.remaining -= 8 + size; c.remaining < 0 {
+	c.remaining -= 8 + size
+	if c.remaining < 0 || c.padded && c.remaining < size&1 {
 		return "", 0, FormatError("chunk exceeds the file size")
 	}
 	return string(h[:4]), size, nil

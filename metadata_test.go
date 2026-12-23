@@ -120,3 +120,31 @@ func TestMetadataAgainstLibwebp(t *testing.T) {
 		}
 	}
 }
+
+// TestPaddingOutsideFile checks that, as with libwebp, the padding of the image
+// has to be a part of files with a VP8X chunk, but not of others.
+func TestPaddingOutsideFile(t *testing.T) {
+	odd := func(o *Options) []byte {
+		for q := 1; q <= 100; q++ {
+			o.Quality = q
+			data := encode(t, image.NewGray(image.Rect(0, 0, q, 3)), o)
+			if i := bytes.Index(data, []byte("VP8 ")); data[i+4]&1 == 1 {
+				data[4]-- // the last byte of the size is even
+				return data
+			}
+		}
+		t.Fatal("no image of odd size")
+		return nil
+	}
+	if _, err := Decode(bytes.NewReader(odd(&Options{}))); err != nil {
+		t.Error(err)
+	}
+	// ICC profiles precede the image, so its padding comes last.
+	extended := odd(&Options{Metadata: &Metadata{ICCProfile: []byte("profile!")}})
+	if _, err := Decode(bytes.NewReader(extended)); err == nil {
+		t.Error("the padding is outside the file, but there is no error")
+	}
+	if _, err := DecodeConfig(bytes.NewReader(extended)); err == nil {
+		t.Error("the padding is outside the file, but DecodeConfig returns no error")
+	}
+}
