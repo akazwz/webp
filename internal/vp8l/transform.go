@@ -1009,6 +1009,36 @@ func withoutGreen(p uint32) uint32 {
 	return p&^oddBytes | (p|^uint32(oddBytes)-(g<<16|g))&oddBytes
 }
 
+// A colorIndex tells the positions of up to 256 colors. It is a hash table with
+// linear probing that is at most a quarter full.
+type colorIndex struct {
+	colors  [1 << colorIndexBits]uint32
+	indices [1 << colorIndexBits]uint16 // plus one; zero if the slot is free
+}
+
+const colorIndexBits = 10
+
+func newColorIndex(colors []uint32) *colorIndex {
+	t := new(colorIndex)
+	for i, c := range colors {
+		h := cacheIndex(c, colorIndexBits) & (1<<colorIndexBits - 1)
+		for t.indices[h] != 0 {
+			h = (h + 1) & (1<<colorIndexBits - 1)
+		}
+		t.colors[h], t.indices[h] = c, uint16(i+1)
+	}
+	return t
+}
+
+// of returns the position of a color that must be among them.
+func (t *colorIndex) of(c uint32) uint32 {
+	h := cacheIndex(c, colorIndexBits) & (1<<colorIndexBits - 1)
+	for t.colors[h] != c || t.indices[h] == 0 {
+		h = (h + 1) & (1<<colorIndexBits - 1)
+	}
+	return uint32(t.indices[h] - 1)
+}
+
 // palette returns the colors of an image in ascending order, or nil if there
 // are more than 256.
 func palette(pix []uint32) []uint32 {
@@ -1037,6 +1067,15 @@ func palette(pix []uint32) []uint32 {
 	return colors
 }
 
+// lumaPalette orders colors by opacity and brightness, which makes predicting
+// indices work about as well as predicting a gray image.
+func lumaPalette(colors []uint32) []uint32 {
+	key := func(c uint32) uint32 { return c>>24<<16 | (2*(c>>16&255) + 5*(c>>8&255) + c&255) }
+	out := slices.Clone(colors)
+	slices.SortFunc(out, func(a, b uint32) int { return cmp.Or(cmp.Compare(key(a), key(b)), cmp.Compare(a, b)) })
+	return out
+}
+
 // chainPalette orders colors so that each is followed by the closest one left.
 // Similar colors then have close indices, which makes indices predictable.
 func chainPalette(colors []uint32) []uint32 {
@@ -1063,20 +1102,14 @@ func applyPalette(pix []uint32, width, height int, colors []uint32) (packed []ui
 	bits := paletteBits(len(colors))
 	packedWidth = tiles(width, bits)
 	packed = make([]uint32, packedWidth*height)
-	type entry struct{ color, index uint32 }
-	lookup := make([]entry, len(colors))
-	for i, c := range colors {
-		lookup[i] = entry{c, uint32(i)}
-	}
-	slices.SortFunc(lookup, func(a, b entry) int { return cmp.Compare(a.color, b.color) })
-	last, index := lookup[0].color, lookup[0].index
+	lookup := newColorIndex(colors)
+	last, index := colors[0], uint32(0)
 	for y := range height {
 		out := packed[y*packedWidth:][:packedWidth]
 		for x, p := range pix[y*width:][:width] {
 			if p != last {
 				last = p
-				i, _ := slices.BinarySearchFunc(lookup, p, func(e entry, p uint32) int { return cmp.Compare(e.color, p) })
-				index = lookup[i&255].index
+				index = lookup.of(p)
 			}
 			shift := 8 + (x&(1<<bits-1))*(8>>bits)
 			out[x>>bits] |= black | index<<shift

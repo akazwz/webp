@@ -125,6 +125,11 @@ type plan struct {
 	regionBits    int
 }
 
+// smallPalette is the number of pixels up to which images with a palette may be
+// textures or icons. Larger ones tend to be screenshots, which consist of
+// repetitions.
+const smallPalette = 1 << 17
+
 // plans returns the transforms worth trying, judging by how well they
 // concentrate the values of the channels.
 func (e *encoder) plans(colors []uint32) []plan {
@@ -132,6 +137,12 @@ func (e *encoder) plans(colors []uint32) []plan {
 	regionBits := 3
 	if colors != nil {
 		regionBits = 5
+	}
+	if colors != nil && n <= smallPalette {
+		regionBits = 4
+		if e.effort == EffortBest {
+			regionBits = 3
+		}
 	}
 	if e.effort == EffortFast {
 		regionBits = 6
@@ -144,7 +155,10 @@ func (e *encoder) plans(colors []uint32) []plan {
 		regionBits++
 	}
 	tileBits := 4
-	if e.effort == EffortFast {
+	switch {
+	case colors == nil && n <= 1<<16: // icons change more from pixel to pixel
+		tileBits = 3
+	case e.effort == EffortFast:
 		tileBits = 5
 	}
 	for tiles(e.width, tileBits)*tiles(e.height, tileBits) > 1<<16 {
@@ -165,6 +179,10 @@ func (e *encoder) plans(colors []uint32) []plan {
 	var direct, diff channelCounts
 	var directGreenRB, diffGreenRB [2][256]uint32
 	var indices [256]uint32
+	var lookup *colorIndex
+	if colors != nil {
+		lookup = newColorIndex(colors)
+	}
 	sampleScale := float32(1)
 	if e.effort == EffortFast && n >= 1<<14 && colors == nil && e.height >= 32 {
 		// Sample every 16th row for fast transform selection on large images.
@@ -235,8 +253,7 @@ func (e *encoder) plans(colors []uint32) []plan {
 					lDiffGreenRB[0][(db-dg)&255]++
 					lDiffGreenRB[1][(dr-dg)&255]++
 					if colors != nil {
-						k, _ := slices.BinarySearch(colors, p)
-						lIndices[k]++
+						lIndices[lookup.of(p)]++
 					}
 				}
 				mu.Lock()
@@ -287,8 +304,7 @@ func (e *encoder) plans(colors []uint32) []plan {
 			diffGreenRB[0][(db-dg)&255]++
 			diffGreenRB[1][(dr-dg)&255]++
 			if colors != nil {
-				k, _ := slices.BinarySearch(colors, p)
-				indices[k]++
+				indices[lookup.of(p)]++
 			}
 		}
 	}
@@ -349,6 +365,14 @@ func (e *encoder) plans(colors []uint32) []plan {
 				first = other
 			}
 		}
+		if first.colors != nil && n <= smallPalette {
+			// Textures are smaller if their indices are predicted.
+			byLuma := indexed
+			byLuma.colors, byLuma.predict, byLuma.tileBits = lumaPalette(colors), true, tileBits
+			if s := e.sample(); s.trialSize(byLuma) < s.trialSize(indexed) {
+				return []plan{byLuma}
+			}
+		}
 		return []plan{first.plan}
 	}
 	best := []plan{first.plan, other.plan}
@@ -373,6 +397,10 @@ func (e *encoder) plans(colors []uint32) []plan {
 		}
 		indexed.predict, indexed.tileBits = true, max(tileBits-1, 2)
 		best = append(best, indexed)
+		if byLuma := lumaPalette(colors); !slices.Equal(byLuma, indexed.colors) {
+			indexed.colors = byLuma
+			best = append(best, indexed)
+		}
 	}
 	return best
 }
