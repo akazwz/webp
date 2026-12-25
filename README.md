@@ -73,7 +73,7 @@ mise run fuzz
 
 Plain `go test ./...` works too. It skips the tests that need libwebp.
 
-The decoder gives the same results as libwebp, sample by sample. The tests check this for the files libwebp is tested with, for random images and animations, and for damaged files, which both also have to reject alike.
+The decoder gives the same results as libwebp, sample by sample. The tests check this for the files libwebp is tested with, for random images and animations, and for damaged still images, which both also have to reject alike. For animations that break the rules of the format, the two can differ in what they accept.
 
 ## Acknowledgements
 

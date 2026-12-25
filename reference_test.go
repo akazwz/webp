@@ -568,6 +568,29 @@ func TestRandomFrames(t *testing.T) {
 	})
 }
 
+// TestFrameTailsAgainstLibwebp checks that libwebp agrees with TestFrameTails.
+func TestFrameTailsAgainstLibwebp(t *testing.T) {
+	t.Parallel()
+	tool := referenceTool(t, "anim_dump")
+	for _, c := range frameTails {
+		data := animationWithTail(t, c.tail)
+		if c.ok {
+			if err := compareWithAnimDump(t, tool, data, decodeAll(t, data)); err != nil {
+				t.Errorf("%s: %v", c.name, err)
+			}
+			continue
+		}
+		dir := t.TempDir()
+		in := filepath.Join(dir, "in.webp")
+		if err := os.WriteFile(in, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if exec.Command(tool, "-folder", dir, in).Run() == nil {
+			t.Errorf("%s: anim_dump accepts it", c.name)
+		}
+	}
+}
+
 func putUint24s(b []byte, values ...int) []byte {
 	for _, v := range values {
 		b = append(b, byte(v), byte(v>>8), byte(v>>16))

@@ -556,7 +556,11 @@ func readChunks(chunks *chunkReader, mode readMode) (*file, error) {
 			}
 			continue
 		}
-		data, err := chunks.read(size)
+		// As in libwebp, the padding is part of the content. It can thus be that
+		// of the last chunk in a frame.
+		padding := size & 1
+		chunks.remaining -= padding
+		data, err := chunks.read(size + padding)
 		if err != nil {
 			return nil, err
 		}
@@ -598,10 +602,24 @@ func (f *frame) parse(data []byte) error {
 	width, height := uint24(data[6:])+1, uint24(data[9:])+1
 	f.delay = uint24(data[12:])
 	f.dispose, f.overwrite = data[15]&frameDispose != 0, data[15]&frameOverwrite != 0
-	chunks := &chunkReader{r: bytes.NewReader(data[header:]), remaining: int64(len(data) - header)}
+	chunks := &chunkReader{r: bytes.NewReader(data[header:]), remaining: int64(len(data) - header), padded: true}
 	id, size, err := chunks.next()
 	if err == nil {
 		err = f.read(chunks, id, size, readFirst)
+	}
+	if err == nil {
+		err = chunks.pad(int64(len(f.data)))
+	}
+	// Only unknown chunks may follow the image.
+	for err == nil && chunks.remaining > 0 {
+		if id, size, err = chunks.next(); err != nil {
+			break
+		}
+		switch id {
+		case "VP8 ", "VP8L", "VP8X", "ALPH", "ANIM", "ANMF", "ICCP", "EXIF", "XMP ":
+			return FormatError("unexpected chunk after the image of a frame")
+		}
+		err = chunks.skip(size)
 	}
 	if err == io.ErrUnexpectedEOF {
 		return FormatError("incomplete frame")

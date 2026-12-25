@@ -273,6 +273,64 @@ func TestDecodeAllErrors(t *testing.T) {
 	}
 }
 
+// rawChunk returns a chunk without padding. The size may be wrong.
+func rawChunk(id string, size uint32, content string) string {
+	return id + string(binary.LittleEndian.AppendUint32(nil, size)) + content
+}
+
+// animationWithTail returns an animation of two frames of 4x4 pixels, with tail
+// after the image of the first.
+func animationWithTail(t testing.TB, tail string) []byte {
+	m := encode(t, testimage.Photo(4, 4), &Options{Lossless: true})[containerHeader:]
+	header := make([]byte, 16)
+	putUint24(header[6:], 3)
+	putUint24(header[9:], 3)
+	frame := append(header, m...)
+	var c container
+	c.addHeader(flagAnimation, 4, 4)
+	c.add("ANIM", make([]byte, 6))
+	c.add("ANMF", append(bytes.Clone(frame), tail...))
+	c.add("ANMF", frame)
+	return c.bytes()
+}
+
+// frameTails tells what may follow the image of a frame.
+var frameTails = []struct {
+	name, tail string
+	ok         bool
+}{
+	{"nothing", "", true},
+	{"unknown", rawChunk("UNKN", 2, "ab"), true},
+	{"two unknown", rawChunk("UNKN", 3, "abc\x00") + rawChunk("ZERO", 0, ""), true},
+	{"padding is that of the frame", rawChunk("UNKN", 3, "abc"), true},
+	{"content is the padding of the frame", rawChunk("UNKN", 4, "abc"), true},
+	{"one byte", "a", false},
+	{"part of a header", "UNKN", false},
+	{"too large", rawChunk("UNKN", 20, "ab"), false},
+	{"huge", rawChunk("UNKN", 1<<32-1, "ab"), false},
+	{"image", rawChunk("VP8L", 2, "ab"), false},
+	{"lossy image", rawChunk("VP8 ", 2, "ab"), false},
+	{"alpha", rawChunk("ALPH", 2, "ab"), false},
+	{"header", rawChunk("VP8X", 2, "ab"), false},
+	{"animation", rawChunk("ANIM", 2, "ab"), false},
+	{"frame", rawChunk("ANMF", 2, "ab"), false},
+	{"color profile", rawChunk("ICCP", 2, "ab"), false},
+	{"EXIF", rawChunk("EXIF", 2, "ab"), false},
+	{"XMP after unknown", rawChunk("UNKN", 0, "") + rawChunk("XMP ", 2, "ab"), false},
+}
+
+func TestFrameTails(t *testing.T) {
+	t.Parallel()
+	for _, c := range frameTails {
+		a, err := DecodeAll(bytes.NewReader(animationWithTail(t, c.tail)))
+		if (err == nil) != c.ok {
+			t.Errorf("%s: %v", c.name, err)
+		} else if c.ok && len(a.Images) != 2 {
+			t.Errorf("%s: %d images", c.name, len(a.Images))
+		}
+	}
+}
+
 func FuzzDecodeAll(f *testing.F) {
 	for _, o := range []Options{{}, {Lossless: true}} {
 		f.Add(encodeAll(f, newAnimation(testimage.Animation(24, 20, 3, true)), &o))
