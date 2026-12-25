@@ -392,6 +392,30 @@ func TestDamagedFiles(t *testing.T) {
 	}
 }
 
+// FuzzReference checks that we accept the same files as dwebp, and that both
+// decode them to the same samples. Unlike FuzzDecode it notices wrong pixels,
+// but it is slower, as it starts dwebp every time.
+func FuzzReference(f *testing.F) {
+	dwebp := referenceTool(f, "dwebp")
+	names, _ := filepath.Glob("testdata/*.webp")
+	for _, name := range append(names, conformanceFiles(f)...) {
+		if data := readTestFile(f, name); len(data) < 20000 {
+			f.Add(data)
+		}
+	}
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > 20 && string(data[12:16]) == "VP8X" && data[20]&flagAnimation != 0 {
+			return // dwebp decodes only still images
+		}
+		if c, err := DecodeConfig(bytes.NewReader(data)); err == nil && c.Width*c.Height > 1<<18 {
+			return
+		}
+		if _, err := compareWithDwebp(dwebp, t.TempDir(), data); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
 func damage(r *rand.Rand, b []byte) []byte {
 	switch r.IntN(8) {
 	case 0:

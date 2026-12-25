@@ -68,7 +68,7 @@ depends = ["lint", "test", "test:scalar", "test:amd64", "test:race"]
 
 [tasks.fuzz]
 description = "Fuzz everything, for 30 seconds each"
-depends = ["fuzz:still", "fuzz:animation", "fuzz:processors", "fuzz:encode"]
+depends = ["fuzz:still", "fuzz:animation", "fuzz:processors", "fuzz:encode", "fuzz:reference", "fuzz:codes"]
 
 [tasks."fuzz:still"]
 description = "Fuzz Decode for 30 seconds"
@@ -85,6 +85,14 @@ run = "go test -run '^$' -fuzz 'FuzzProcessors$' -fuzztime 30s -fuzzminimizetime
 [tasks."fuzz:encode"]
 description = "Fuzz Encode for 30 seconds"
 run = "go test -run '^$' -fuzz 'FuzzEncode$' -fuzztime 30s -fuzzminimizetime 1s -parallel 2 ."
+
+[tasks."fuzz:reference"]
+description = "Fuzz decoding against libwebp for 30 seconds"
+run = "go test -run '^$' -fuzz 'FuzzReference$' -fuzztime 30s -fuzzminimizetime 10x -parallel 2 ."
+
+[tasks."fuzz:codes"]
+description = "Fuzz the tables of prefix codes for 30 seconds"
+run = "go test -run '^$' -fuzz 'FuzzCodeTable$' -fuzztime 30s -fuzzminimizetime 10x -parallel 2 ./internal/vp8l"
 
 [tasks.bench]
 description = "Measure the speed of this library"

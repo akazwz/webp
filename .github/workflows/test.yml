@@ -34,10 +34,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
-      # Linting and fuzzing do not compare with libwebp. Building it needs a
-      # POSIX shell, so on Windows the tests that do are skipped.
+      # Linting does not compare with libwebp. Building it needs a POSIX
+      # shell, so on Windows the tests that do are skipped.
       # Elsewhere they fail if something of libwebp is missing.
-      REFERENCE: ${{ matrix.task != 'lint' && matrix.task != 'fuzz' && !startsWith(matrix.os, 'windows') }}
+      REFERENCE: ${{ matrix.task != 'lint' && !startsWith(matrix.os, 'windows') }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -60,4 +60,6 @@ jobs:
         if: failure() && matrix.task == 'fuzz'
         with:
           name: fuzz-${{ matrix.os }}
-          path: testdata/fuzz
+          path: |
+            testdata/fuzz
+            internal/vp8l/testdata/fuzz
