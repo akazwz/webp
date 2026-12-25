@@ -32,7 +32,7 @@ fetch() {
   git -C ".cache/$1" checkout -q --force FETCH_HEAD
 }
 fetch libwebp-test-data 06ddd96e276c2c638a72d39d3c0f340afd61978c
-fetch libwebp 37320ddc005584cc1f6d9ba0cc9fded855f39250
+fetch libwebp 7dbad401961690e1803006f638add386ac38e6c4
 cmake -S .cache/libwebp -B .cache/libwebp/build -DCMAKE_BUILD_TYPE=Release -DWEBP_ENABLE_SIMD=OFF -DCMAKE_PREFIX_PATH="$(mise where conda:libwebp)"
 cmake --build .cache/libwebp/build --target dwebp anim_dump -j 4
 '''
