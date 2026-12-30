@@ -403,42 +403,24 @@ func toNRGBA(p *vp8.Picture, alpha []byte) *image.NRGBA {
 	cw, ch := (w+1)/2, (h+1)/2
 	stride := p.Stride()
 	forEachBand(w, h, func(from, to int) {
-		us, vs := make([]int32, cw), make([]int32, cw)
+		us, vs := make([]uint16, cw+2), make([]uint16, cw+2)
 		for y := from; y < to; y++ {
 			// The closest chroma samples weigh three times as much as the second
 			// closest, in both directions.
 			near := y / 2
 			far := min(max(near-1+y&1*2, 0), ch-1)
-			u0, u1 := p.U[near*stride/2:][:cw], p.U[far*stride/2:][:cw]
-			v0, v1 := p.V[near*stride/2:][:cw], p.V[far*stride/2:][:cw]
-			for x := range us {
-				us[x], vs[x] = 3*int32(u0[x])+int32(u1[x]), 3*int32(v0[x])+int32(v1[x])
-			}
-			row, out := p.Y[y*stride:][:w], m.Pix[y*m.Stride:][:4*w]
-			for x, l := range row {
-				near := x / 2
-				far := min(max(near-1+x&1*2, 0), cw-1)
-				u, v := (3*us[near]+us[far]+8)>>4, (3*vs[near]+vs[far]+8)>>4
-				// BT.601 limited range with 14 fractional bits, in two steps.
-				l := int32(l) * 19077 >> 8
-				q := out[4*x:][:4]
-				q[0] = clampFixed(l + v*26149>>8 - 14234)
-				q[1] = clampFixed(l - u*6419>>8 - v*13320>>8 + 8708)
-				q[2] = clampFixed(l + u*33050>>8 - 17685)
-				q[3] = 255
-			}
+			near, far = near*stride/2, far*stride/2
+			dsp.BlendChroma(us, p.U[near:][:cw], p.U[far:][:cw])
+			dsp.BlendChroma(vs, p.V[near:][:cw], p.V[far:][:cw])
+			var a []byte
 			if alpha != nil {
-				for x, a := range alpha[y*w:][:w] {
-					out[4*x+3] = a
-				}
+				a = alpha[y*w:][:w]
 			}
+			dsp.YUVToNRGBA(m.Pix[y*m.Stride:], p.Y[y*stride:][:w], us, vs, a)
 		}
 	})
 	return m
 }
-
-// clampFixed rounds a number with 6 fractional bits down to a byte.
-func clampFixed(v int32) byte { return byte(min(max(v>>6, 0), 255)) }
 
 // fromYCbCr copies the planes of a 4:2:0 image without a detour through RGB.
 func fromYCbCr(p *vp8.Picture, m *image.YCbCr) bool {

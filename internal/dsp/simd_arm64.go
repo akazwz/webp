@@ -242,3 +242,8 @@ func loadRGBASIMD(dst []uint32, src []byte) (int, bool) {
 	opaque := alphaAnd.Or(archsimd.BroadcastUint32x4(0x00ffffff).ReshapeToUint8s()).Equal(archsimd.BroadcastUint8x16(0xff)).Not().None()
 	return n, opaque
 }
+
+// mulHighU returns the high halves of the unsigned products.
+func mulHighU(a, k archsimd.Uint16x8) archsimd.Uint16x8 {
+	return high16(a.MulWiden(k), a.HiToLo().MulWiden(k.HiToLo()))
+}

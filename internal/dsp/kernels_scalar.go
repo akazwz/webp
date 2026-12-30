@@ -69,3 +69,7 @@ func subScaledTileSIMD(pix []uint32, width, x0, y0, x1, y1 int, greenToRed, gree
 }
 func storeRGBASIMD(dst []byte, pix []uint32) int        { panic("dsp: no SIMD") }
 func loadRGBASIMD(dst []uint32, src []byte) (int, bool) { panic("dsp: no SIMD") }
+
+func blendChromaSIMD(dst []uint16, near, far []byte) int { panic("dsp: no SIMD") }
+
+func yuvToNRGBASIMD(dst, y []byte, u, v []uint16, alpha []byte) int { panic("dsp: no SIMD") }
