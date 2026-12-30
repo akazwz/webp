@@ -10,6 +10,7 @@ import (
 	"image/draw"
 	"io"
 	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"sync"
@@ -363,6 +364,38 @@ func TestSamples(t *testing.T) {
 	}
 }
 
+// TestDecodeNRGBA checks that DecodeNRGBA agrees with DecodeAll, and with Decode
+// on what it accepts, and on the pixels if both return the same type.
+func TestDecodeNRGBA(t *testing.T) {
+	t.Parallel()
+	names, err := filepath.Glob("testdata/*.webp")
+	if err != nil || len(names) == 0 {
+		t.Fatal("no samples", err)
+	}
+	for _, name := range names {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := DecodeNRGBA(bytes.NewReader(data))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if want := decodeAll(t, data).Images[0]; !reflect.DeepEqual(want, image.Image(got)) {
+			t.Errorf("%s: DecodeAll returns something else", name)
+		}
+		if want, ok := decode(t, data).(*image.NRGBA); ok && !reflect.DeepEqual(want, got) {
+			t.Errorf("%s: Decode returns something else", name)
+		}
+		for _, n := range []int{0, 11, len(data) / 2, len(data) - 1} {
+			_, wantErr := Decode(bytes.NewReader(data[:n]))
+			if _, err := DecodeNRGBA(bytes.NewReader(data[:n])); (err == nil) != (wantErr == nil) {
+				t.Errorf("%s, first %d bytes: %v, but Decode says %v", name, n, err, wantErr)
+			}
+		}
+	}
+}
+
 func FuzzDecode(f *testing.F) {
 	m := testimage.WithAlpha(testimage.Photo(37, 29))
 	for _, o := range []Options{{}, {Quality: 5}, {Lossless: true}} {
@@ -427,6 +460,16 @@ func BenchmarkDecode(b *testing.B) {
 			}
 		})
 	}
+	data := encode(b, m, nil)
+	b.Run("lossy/NRGBA", func(b *testing.B) {
+		b.SetBytes(int64(len(m.Pix)))
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, err := DecodeNRGBA(bytes.NewReader(data)); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
 
 func checksum(m image.Image) uint32 {

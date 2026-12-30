@@ -69,6 +69,47 @@ func TestAgainstLibwebp(t *testing.T) {
 	}
 }
 
+// TestNRGBAAgainstLibwebp checks that both convert to the same RGB values. The
+// sizes cover the borders of images and what is left over after whole vectors.
+func TestNRGBAAgainstLibwebp(t *testing.T) {
+	t.Parallel()
+	dwebp, err := exec.LookPath("dwebp")
+	if err != nil {
+		skipReference(t, "dwebp is not installed")
+	}
+	for _, size := range [][2]int{{1, 1}, {1, 40}, {2, 3}, {15, 9}, {16, 16}, {17, 5}, {33, 2}, {333, 217}, {700, 301}} {
+		for _, alpha := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%dx%d/alpha=%v", size[0], size[1], alpha), func(t *testing.T) {
+				t.Parallel()
+				m := testimage.Photo(size[0], size[1])
+				if alpha {
+					m = testimage.WithAlpha(m)
+				}
+				data := encode(t, m, nil)
+				dir := t.TempDir()
+				in, out := filepath.Join(dir, "in.webp"), filepath.Join(dir, "out.pam")
+				if err := os.WriteFile(in, data, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if msg, err := exec.Command(dwebp, in, "-pam", "-o", out).CombinedOutput(); err != nil {
+					t.Fatalf("dwebp: %v\n%s", err, msg)
+				}
+				want, err := os.ReadFile(out)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := DecodeNRGBA(bytes.NewReader(data))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(got.Pix) != 4*size[0]*size[1] || !bytes.HasSuffix(want, got.Pix) {
+					t.Error("dwebp decodes something else")
+				}
+			})
+		}
+	}
+}
+
 // TestAnimationAgainstLibwebp checks that libwebp finds the frames in what
 // EncodeAll writes, and that it decodes them to the same RGB values.
 func TestAnimationAgainstLibwebp(t *testing.T) {

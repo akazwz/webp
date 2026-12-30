@@ -364,16 +364,9 @@ func Decode(r io.Reader) (image.Image, error) {
 	if err != nil {
 		return nil, err
 	}
-	if f.animated {
-		c := newCanvas(f.width, f.height)
-		if err := c.draw(&f.frames[0]); err != nil {
-			return nil, err
-		}
-		return c.m, nil
-	}
 	d := &f.frames[0]
-	if d.lossless {
-		return d.decodeLossless()
+	if f.animated || d.lossless {
+		return f.decodeFirst()
 	}
 	pic, alpha, err := d.decodeLossy(expand)
 	if err != nil {
@@ -389,6 +382,30 @@ func Decode(r io.Reader) (image.Image, error) {
 		return m, nil
 	}
 	return &image.NYCbCrA{YCbCr: *m, A: alpha, AStride: pic.Width}, nil
+}
+
+// DecodeNRGBA is like Decode, but always returns RGB colors, which are not
+// premultiplied with alpha. For lossy images it interpolates the chroma samples,
+// with the same result as libwebp. Converting the image that Decode returns gives
+// slightly different colors.
+func DecodeNRGBA(r io.Reader) (*image.NRGBA, error) {
+	f, err := readFile(r, readFirst)
+	if err != nil {
+		return nil, err
+	}
+	return f.decodeFirst()
+}
+
+// decodeFirst returns what an image shows, or an animation at its start.
+func (f *file) decodeFirst() (*image.NRGBA, error) {
+	if !f.animated {
+		return f.frames[0].decode()
+	}
+	c := newCanvas(f.width, f.height)
+	if err := c.draw(&f.frames[0]); err != nil {
+		return nil, err
+	}
+	return c.m, nil
 }
 
 // DecodeConfig returns the color model and dimensions of a WebP image without

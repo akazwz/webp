@@ -20,6 +20,7 @@ err = webp.Encode(w, img, &webp.Options{Quality: 90})
 err = webp.Encode(w, img, &webp.Options{Lossless: true})
 
 img, err := webp.Decode(r)
+rgb, err := webp.DecodeNRGBA(r)                           // always RGB pixels
 
 meta, err := webp.DecodeMetadata(r)                       // ICC profile, EXIF, XMP
 err = webp.Encode(w, img, &webp.Options{Metadata: meta})
@@ -30,7 +31,7 @@ err = webp.EncodeAll(w, &webp.Animation{Images: images, Delay: delays}, nil)
 
 `Options.Compression` trades speed for size: `BestSpeed`, `DefaultCompression` or `BestCompression`. For the lossless images of the comparison below, `BestSpeed` takes a fifth of the time of the default and makes files 16% larger; `BestCompression` takes four times as long and makes them 4% smaller.
 
-`Decode` returns `*image.YCbCr` for lossy images, `*image.NYCbCrA` if they have transparency, and `*image.NRGBA` for lossless ones. For animations it returns the first image. The example of `EncodeAll` shows how to convert a GIF.
+`Decode` returns `*image.YCbCr` for lossy images, `*image.NYCbCrA` if they have transparency, and `*image.NRGBA` for lossless ones. For animations it returns the first image. If you need RGB pixels, use `DecodeNRGBA`: it interpolates the chroma samples like libwebp and, with SIMD, is faster than converting the result of `Decode`. The example of `EncodeAll` shows how to convert a GIF.
 
 ## Performance
 
