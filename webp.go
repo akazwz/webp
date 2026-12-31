@@ -451,14 +451,24 @@ func (f *frame) decodeLossless() (*image.NRGBA, error) {
 	}
 	var m *image.NRGBA
 	var rest []byte
-	err = vp8l.Decode(f.data, func(rows []uint32) {
+	next := func(pixels int) []byte {
 		if m == nil { // not earlier, as the data may be bad
 			m = image.NewNRGBA(image.Rect(0, 0, c.Width, c.Height))
 			rest = m.Pix
 		}
-		dsp.StoreRGBA(rest, rows)
-		rest = rest[4*len(rows):]
-	})
+		dst := rest[:4*pixels]
+		rest = rest[4*pixels:]
+		return dst
+	}
+	err = vp8l.Decode(f.data,
+		func(rows []uint32, addGreen bool) {
+			if addGreen {
+				dsp.AddGreenStoreRGBA(next(len(rows)), rows)
+			} else {
+				dsp.StoreRGBA(next(len(rows)), rows)
+			}
+		},
+		func(rows vp8l.Indexed) { rows.StoreRGBA(next(rows.Pixels())) })
 	if err != nil {
 		return nil, FormatError(err.Error())
 	}

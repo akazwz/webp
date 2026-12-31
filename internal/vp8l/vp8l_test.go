@@ -4,6 +4,8 @@ import (
 	"math/rand/v2"
 	"slices"
 	"testing"
+
+	"github.com/akazwz/webp/internal/dsp"
 )
 
 // testImages returns images that exercise different transforms.
@@ -116,7 +118,12 @@ func TestSymbolOutsideAlphabet(t *testing.T) {
 
 func decode(data []byte) (pix []uint32, c Config, err error) {
 	if c, err = DecodeConfig(data); err == nil {
-		err = Decode(data, func(rows []uint32) { pix = append(pix, rows...) })
+		err = Decode(data, func(rows []uint32, addGreen bool) {
+			pix = append(pix, rows...)
+			if addGreen {
+				dsp.AddGreen(pix[len(pix)-len(rows):])
+			}
+		}, nil)
 	}
 	return pix, c, err
 }

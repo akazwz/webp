@@ -248,6 +248,16 @@ func storeRGBASIMD(dst []byte, pix []uint32) int {
 	return i
 }
 
+func addGreenStoreRGBASIMD(dst []byte, pix []uint32) int {
+	green, swap := archsimd.LoadUint8x32Array(&shuffles256.green).BitsToInt8(), archsimd.LoadUint8x32Array(&shuffles256.swapRedBlue).BitsToInt8()
+	i := 0
+	for ; i+8 <= len(pix); i += 8 {
+		v := loadPixels8(pix, i)
+		v.Add(v.LookupModOrZeroGrouped(green)).LookupModOrZeroGrouped(swap).StoreArray((*[32]byte)(dst[4*i:]))
+	}
+	return i
+}
+
 func loadRGBASIMD(dst []uint32, src []byte) (int, bool) {
 	idx32 := archsimd.LoadUint8x32Array(&shuffles256.swapRedBlue).BitsToInt8()
 	alpha32 := archsimd.BroadcastUint8x32(0xff)

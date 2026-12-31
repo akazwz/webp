@@ -19,7 +19,7 @@ func TestBuildCodeTable(t *testing.T) {
 		{[]uint8{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15}, true},
 		{[]uint8{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, false},
 	} {
-		if err := new(decoder).build(new(codeTable), c.lengths); (err == nil) != c.ok {
+		if err := buildLengths(new(decoder), new(codeTable), c.lengths); (err == nil) != c.ok {
 			t.Errorf("%v: %v", c.lengths, err)
 		}
 	}
@@ -33,7 +33,7 @@ func putSimpleCode(w *bitWriter, symbol int) {
 
 func readTestCode(w *bitWriter, symbols int) error {
 	d := &decoder{r: bitReader{data: append(w.finish(), make([]byte, 8)...)}}
-	return d.readCode(new(codeTable), make([]uint8, symbols))
+	return d.readCode(new(codeTable), symbols)
 }
 
 func TestSimpleCodes(t *testing.T) {

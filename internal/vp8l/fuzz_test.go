@@ -49,11 +49,11 @@ func FuzzCodeTable(f *testing.F) {
 		d := new(decoder)
 		other := []uint8{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 15}
 		var before, table codeTable
-		if err := d.build(&before, other); err != nil {
+		if err := buildLengths(d, &before, other); err != nil {
 			t.Fatal(err)
 		}
 		want, ok := slowTable(lengths)
-		if err := d.build(&table, lengths); (err == nil) != ok {
+		if err := buildLengths(d, &table, lengths); (err == nil) != ok {
 			t.Fatalf("%v: %v, want ok %v", lengths, err, ok)
 		}
 		if ok {
@@ -62,6 +62,16 @@ func FuzzCodeTable(f *testing.F) {
 		want, _ = slowTable(other)
 		checkTable(t, &before, d.sub, want)
 	})
+}
+
+func buildLengths(d *decoder, t *codeTable, lengths []uint8) error {
+	d.code.reset()
+	for s, n := range lengths {
+		if n > 0 {
+			d.code.add(s, n)
+		}
+	}
+	return d.build(t)
 }
 
 type codeword struct {

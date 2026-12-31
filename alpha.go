@@ -1,6 +1,7 @@
 package webp
 
 import (
+	"github.com/akazwz/webp/internal/dsp"
 	"github.com/akazwz/webp/internal/par"
 	"github.com/akazwz/webp/internal/vp8l"
 )
@@ -140,28 +141,17 @@ func unfilterAlpha(alpha []byte, width, filter int) {
 	if filter == filterNone {
 		return
 	}
-	for x := 1; x < width; x++ {
-		alpha[x] += alpha[x-1]
-	}
+	dsp.UnfilterHorizontal(alpha[:width], 0)
 	for y := width; y < len(alpha); y += width {
 		row, top := alpha[y:][:width], alpha[y-width:][:width]
-		left := row[0] + top[0]
-		row[0] = left
+		row[0] += top[0]
 		switch filter {
 		case filterHorizontal:
-			for x := 1; x < len(row); x++ {
-				left += row[x]
-				row[x] = left
-			}
+			dsp.UnfilterHorizontal(row[1:], row[0])
 		case filterVertical:
-			for x := 1; x < len(row); x++ {
-				row[x] += top[x]
-			}
+			dsp.UnfilterVertical(row[1:], top[1:])
 		case filterGradient:
-			for x := 1; x < len(row); x++ {
-				left = row[x] + byte(gradient(left, top[x], top[x-1]))
-				row[x] = left
-			}
+			dsp.UnfilterGradient(row[1:], top, row[0])
 		}
 	}
 }
@@ -186,12 +176,12 @@ func decodeAlpha(data []byte, width, height int) ([]byte, error) {
 		copy(alpha, data)
 	case 1:
 		rest := alpha
-		err := vp8l.DecodeRaw(data, width, height, func(rows []uint32) {
-			dst := rest[:len(rows)]
-			for i, p := range rows {
-				dst[i] = byte(p >> 8)
-			}
+		err := vp8l.DecodeRaw(data, width, height, func(rows []uint32, _ bool) {
+			dsp.Green(rest, rows)
 			rest = rest[len(rows):]
+		}, func(rows vp8l.Indexed) {
+			rows.StoreGreen(rest)
+			rest = rest[rows.Pixels():]
 		})
 		if err != nil {
 			return nil, FormatError(err.Error())

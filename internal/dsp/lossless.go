@@ -54,8 +54,8 @@ func AddPrediction(pix []uint32, left uint32, top, topLeft, topRight []uint32, m
 	case !useSIMD:
 	case 1<<mode&(1<<2|1<<3|1<<4|1<<8|1<<9) != 0:
 		return addPredictionSIMD(pix, top, topLeft, topRight, mode)
-	case 1<<mode&(1<<1|1<<11|1<<12|1<<13) != 0:
-		return addFromLeftSIMD(pix, left, top, topLeft, mode)
+	case 1<<mode&fromLeftModes != 0:
+		return addFromLeftSIMD(pix, left, top, topLeft, topRight, mode)
 	}
 	return 0
 }
@@ -139,6 +139,39 @@ func StoreRGBA(dst []byte, pix []uint32) {
 	}
 }
 
+// AddGreenStoreRGBA is AddGreen followed by StoreRGBA, but does not change pix.
+func AddGreenStoreRGBA(dst []byte, pix []uint32) {
+	dst = dst[:4*len(pix)]
+	if useSIMD {
+		n := addGreenStoreRGBASIMD(dst, pix)
+		dst, pix = dst[4*n:], pix[n:]
+	}
+	for i, p := range pix {
+		one := [1]uint32{p}
+		AddGreen(one[:])
+		binary.BigEndian.PutUint32(dst[4*i:], one[0]<<8|one[0]>>24)
+	}
+}
+
+// FlatRun returns how many of the first pixels are zero and have only neighbors
+// equal to left above them, on both sides as well. That may be too few. The pixels
+// in top start one further to the left and end one further to the right.
+func FlatRun(pix, top []uint32, left uint32) int {
+	if len(pix) < 8 || pix[0] != 0 || top[0] != left || top[1] != left || !useSIMD {
+		return 0
+	}
+	return max(flatRunSIMD(pix, top[:len(pix)], left)-2, 0)
+}
+
+// ZeroRun returns how many of the first pixels have no bits of the mask. That may be
+// too few.
+func ZeroRun(pix []uint32, mask uint32) int {
+	if len(pix) < 16 || pix[0]&mask != 0 || !useSIMD {
+		return 0
+	}
+	return zeroRunSIMD(pix, mask)
+}
+
 // LoadRGBA converts bytes in red, green, blue, alpha order to 0xAARRGGBB pixels
 // and reports whether every pixel has alpha == 255.
 func LoadRGBA(dst []uint32, src []byte) (opaque bool) {
@@ -157,4 +190,57 @@ func LoadRGBA(dst []uint32, src []byte) (opaque bool) {
 		alpha &= v
 	}
 	return opaque && alpha == 0xff000000
+}
+
+// Green stores the green bytes of the pixels, which hold alpha planes.
+func Green(dst []byte, pix []uint32) {
+	dst = dst[:len(pix)]
+	n := 0
+	if useSIMD {
+		n = greenSIMD(dst, pix)
+	}
+	for i, p := range pix[n:] {
+		dst[n+i] = byte(p >> 8)
+	}
+}
+
+// StoreHashed stores each pixel at its product with mul, shifted right by shift.
+func StoreHashed(table *[1 << 11]uint32, pix []uint32, mul uint32, shift uint) {
+	if len(pix) == 0 {
+		return
+	}
+	table[pix[0]*mul>>(shift&31)%uint32(len(table))] = pix[0]
+	if useSIMD {
+		pix = pix[storeHashedSIMD(table, pix, mul, shift):]
+	}
+	for i := 1; i < len(pix); i++ {
+		if p := pix[i]; p != pix[i-1] {
+			table[p*mul>>(shift&31)%uint32(len(table))] = p
+		}
+	}
+}
+
+// AddScaledTiles is AddScaled for the tiles of a row, which have 1<<bits pixels and
+// each their own multipliers: from green to red in the lowest byte, from green to
+// blue, and from red to blue. It returns the number of pixels that are done.
+func AddScaledTiles(pix, multipliers []uint32, bits int) int {
+	if useSIMD && bits >= 3 {
+		return addScaledTilesSIMD(pix, multipliers, bits)
+	}
+	return 0
+}
+
+// LastHashed returns the index of the last pixel that StoreHashed would store at
+// slot, or -1. The slot must be possible with the shift.
+func LastHashed(pix []uint32, mul uint32, shift uint, slot uint32) int {
+	shift &= 31
+	n := len(pix)
+	if n >= 16 && useSIMD {
+		n = lastHashedSIMD(pix, mul, shift, slot)
+	}
+	// It is one of the last 16, or there are fewer.
+	for n > 0 && pix[n-1]*mul>>shift != slot {
+		n--
+	}
+	return n - 1
 }

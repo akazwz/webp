@@ -70,3 +70,23 @@ func TestYUVToNRGBA(t *testing.T) {
 		}
 	}
 }
+
+func TestGreen(t *testing.T) {
+	r := rand.New(rand.NewPCG(3, 4))
+	for n := range 100 {
+		pix := make([]uint32, n)
+		for i := range pix {
+			pix[i] = r.Uint32()
+		}
+		got := make([]byte, n+1) // the last byte must stay zero
+		Green(got, pix)
+		for i, p := range pix {
+			if got[i] != byte(p>>8) {
+				t.Fatalf("%d pixels: %d differs", n, i)
+			}
+		}
+		if got[n] != 0 {
+			t.Fatalf("%d pixels: writes too much", n)
+		}
+	}
+}

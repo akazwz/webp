@@ -230,6 +230,28 @@ func storeRGBASIMD(dst []byte, pix []uint32) int {
 	return n
 }
 
+func addGreenStoreRGBASIMD(dst []byte, pix []uint32) int {
+	green, swap := archsimd.LoadUint8x16Array(&shuffles.green), archsimd.LoadUint8x16Array(&swapRedBlue)
+	n := len(pix) &^ 3
+	i := 0
+	for ; i+16 <= n; i += 16 {
+		p, q := (*[16]uint32)(pix[i:i+16:i+16]), (*[64]byte)(dst[4*i:4*i+64:4*i+64])
+		a := archsimd.LoadUint32x4Array((*[4]uint32)(p[:4])).ReshapeToUint8s()
+		b := archsimd.LoadUint32x4Array((*[4]uint32)(p[4:8])).ReshapeToUint8s()
+		c := archsimd.LoadUint32x4Array((*[4]uint32)(p[8:12])).ReshapeToUint8s()
+		d := archsimd.LoadUint32x4Array((*[4]uint32)(p[12:])).ReshapeToUint8s()
+		lookup(a.Add(lookup(a, green)), swap).StoreArray((*[16]byte)(q[:16]))
+		lookup(b.Add(lookup(b, green)), swap).StoreArray((*[16]byte)(q[16:32]))
+		lookup(c.Add(lookup(c, green)), swap).StoreArray((*[16]byte)(q[32:48]))
+		lookup(d.Add(lookup(d, green)), swap).StoreArray((*[16]byte)(q[48:]))
+	}
+	for ; i+4 <= n; i += 4 {
+		v := loadPixels(pix, i)
+		lookup(v.Add(lookup(v, green)), swap).StoreArray((*[16]byte)(dst[4*i:]))
+	}
+	return n
+}
+
 func loadRGBASIMD(dst []uint32, src []byte) (int, bool) {
 	idx := archsimd.LoadUint8x16Array(&swapRedBlue)
 	alphaAnd := archsimd.BroadcastUint8x16(0xff)

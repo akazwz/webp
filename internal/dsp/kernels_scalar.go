@@ -55,7 +55,7 @@ func subtractScaledSIMD(out, v, a, b []int16, ma, mb int8) { panic("dsp: no SIMD
 func addPredictionSIMD(pix, top, topLeft, topRight []uint32, mode int) int {
 	panic("dsp: no SIMD")
 }
-func addFromLeftSIMD(pix []uint32, left uint32, top, topLeft []uint32, mode int) int {
+func addFromLeftSIMD(pix []uint32, left uint32, top, topLeft, topRight []uint32, mode int) int {
 	panic("dsp: no SIMD")
 }
 func addGreenSIMD(pix []uint32) int { panic("dsp: no SIMD") }
@@ -74,3 +74,29 @@ func loadRGBASIMD(dst []uint32, src []byte) (int, bool) { panic("dsp: no SIMD") 
 func blendChromaSIMD(dst []uint16, near, far []byte) int { panic("dsp: no SIMD") }
 
 func yuvToNRGBASIMD(dst, y []byte, u, v []uint16, alpha []byte) int { panic("dsp: no SIMD") }
+
+func greenSIMD(dst []byte, pix []uint32) int { panic("dsp: no SIMD") }
+
+const fromLeftModes = 0
+
+func unfilterHorizontalSIMD(row []byte, left byte) int { panic("dsp: no SIMD") }
+
+func unfilterVerticalSIMD(row, top []byte) int { panic("dsp: no SIMD") }
+
+func unfilterGradientSIMD(row, top []byte, left byte) int { panic("dsp: no SIMD") }
+
+func storeHashedSIMD(table *[1 << 11]uint32, pix []uint32, mul uint32, shift uint) int {
+	panic("dsp: no SIMD")
+}
+
+func addGreenStoreRGBASIMD(dst []byte, pix []uint32) int { panic("dsp: no SIMD") }
+
+func flatRunSIMD(pix, top []uint32, left uint32) int { panic("dsp: no SIMD") }
+
+func zeroRunSIMD(pix []uint32, mask uint32) int { panic("dsp: no SIMD") }
+
+func addScaledTilesSIMD(pix, multipliers []uint32, bits int) int { panic("dsp: no SIMD") }
+
+func lastHashedSIMD(pix []uint32, mul uint32, shift uint, slot uint32) int {
+	panic("dsp: no SIMD")
+}
