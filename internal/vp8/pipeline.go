@@ -1,15 +1,17 @@
 package vp8
 
 import (
+	"runtime"
 	"sync/atomic"
 
 	"github.com/akazwz/webp/internal/par"
 )
 
 const (
-	// Smaller pictures are decoded by a single goroutine, as starting others
-	// takes longer than it saves.
-	minParallelMBs = 200
+	// Pictures that take less work are decoded by a single goroutine, as starting
+	// others takes longer than it saves. Four bytes take about as long as what
+	// each macroblock needs in any case.
+	minParallelWork = 1000
 	// pipelineRows is how many rows are in the works, enough to keep all
 	// goroutines busy.
 	pipelineRows = 10
@@ -17,6 +19,11 @@ const (
 	// publishing progress to the row below.
 	reconstructStep = 8
 )
+
+// Parallel reports whether Decode uses several goroutines.
+func Parallel(data []byte, width, height int) bool {
+	return (width+15)>>4*((height+15)>>4)+len(data)/4 >= minParallelWork && runtime.GOMAXPROCS(0) > 1
+}
 
 // A decodedRow is what one stage of decodeParallel hands to the next.
 type decodedRow struct {
@@ -273,6 +280,12 @@ func (d *decoder) decodeParallelSinglePart() error {
 					}
 					return true
 				})
+				if y > 0 {
+					// After a failure, a row may be skipped while the one above is
+					// still being written. All rows share the samples in top, so
+					// the row below must not start before that is over.
+					progress[y-1].wait(int32(d.mbW - 1))
+				}
 				progress[y].finish(int32(d.mbW))
 				row.reconstructed <- struct{}{}
 			}

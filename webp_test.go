@@ -18,6 +18,7 @@ import (
 
 	"github.com/akazwz/webp/internal/dsp"
 	"github.com/akazwz/webp/internal/testimage"
+	"github.com/akazwz/webp/internal/vp8"
 )
 
 func encode(t testing.TB, m image.Image, o *Options) []byte {
@@ -391,6 +392,51 @@ func TestDecodeNRGBA(t *testing.T) {
 			_, wantErr := Decode(bytes.NewReader(data[:n]))
 			if _, err := DecodeNRGBA(bytes.NewReader(data[:n])); (err == nil) != (wantErr == nil) {
 				t.Errorf("%s, first %d bytes: %v, but Decode says %v", name, n, err, wantErr)
+			}
+		}
+	}
+}
+
+// TestPooledPicture checks that what is in the buffers from the pool, which
+// DecodeNRGBA uses, makes no difference.
+func TestPooledPicture(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(0))
+	sizes := [][2]int{{300, 301}, {301, 256}, {257, 215}}
+	for h := 1; h <= 50; h++ {
+		sizes = append(sizes, [2]int{1 + h*7%67, h})
+	}
+	for i, size := range sizes {
+		m := testimage.Photo(size[0], size[1])
+		for _, transparent := range []bool{false, true} {
+			if transparent {
+				m = testimage.WithAlpha(m)
+			}
+			data := encode(t, m, &Options{Quality: 1 + i*37%100})
+			f, err := readFile(bytes.NewReader(data), readFirst)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pic, alpha, err := f.frames[0].decodeLossy(vp8.NewPicture, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := toNRGBA(pic, alpha)
+			for _, procs := range []int{1, 4} {
+				runtime.GOMAXPROCS(procs)
+				dirty := vp8.AcquirePicture(size[0], size[1])
+				for _, plane := range [][]byte{dirty.Y, dirty.U, dirty.V} {
+					for j := range plane {
+						plane[j] = byte(j*31 + i)
+					}
+				}
+				dirty.Release()
+				got, err := DecodeNRGBA(bytes.NewReader(data))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("%v, transparent %v, %d processors: wrong pixels", size, transparent, procs)
+				}
 			}
 		}
 	}

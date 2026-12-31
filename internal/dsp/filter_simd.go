@@ -105,13 +105,15 @@ func filterColumnsSIMD(a, b []byte, stride int, e Edge) {
 	store8x2(a, b, 7*stride, r7)
 }
 
-// filterInnerColumnsSIMD transposes the block, by interleaving the rows of the
-// upper half with those of the lower half four times, and back. In between, the
-// edges are filtered like horizontal ones.
-func filterInnerColumnsSIMD(p []byte, stride int, e Edge) {
-	p = p[:15*stride+16]
+// filterLumaSIMD transposes the block, by interleaving the rows of the upper
+// half with those of the lower half four times, and back. In between, the edges
+// are filtered like horizontal ones. The rows then stay in registers for the
+// horizontal edges.
+func filterLumaSIMD(p []byte, o, stride int, top bool, outer, inner Edge) {
+	above := p[max(o-4*stride, 0):]
+	p = p[o:][:15*stride+16]
 	r0 := loadAt(p, 0)
-	r1 := loadAt(p, stride)
+	r1 := loadAt(p, 1*stride)
 	r2 := loadAt(p, 2*stride)
 	r3 := loadAt(p, 3*stride)
 	r4 := loadAt(p, 4*stride)
@@ -126,100 +128,137 @@ func filterInnerColumnsSIMD(p []byte, stride int, e Edge) {
 	r13 := loadAt(p, 13*stride)
 	r14 := loadAt(p, 14*stride)
 	r15 := loadAt(p, 15*stride)
-	var c, t [16]u8x16
-	t[0], t[1] = r0.InterleaveLo(r8), r0.InterleaveHi(r8)
-	t[2], t[3] = r1.InterleaveLo(r9), r1.InterleaveHi(r9)
-	t[4], t[5] = r2.InterleaveLo(r10), r2.InterleaveHi(r10)
-	t[6], t[7] = r3.InterleaveLo(r11), r3.InterleaveHi(r11)
-	t[8], t[9] = r4.InterleaveLo(r12), r4.InterleaveHi(r12)
-	t[10], t[11] = r5.InterleaveLo(r13), r5.InterleaveHi(r13)
-	t[12], t[13] = r6.InterleaveLo(r14), r6.InterleaveHi(r14)
-	t[14], t[15] = r7.InterleaveLo(r15), r7.InterleaveHi(r15)
-	c[0], c[1] = t[0].InterleaveLo(t[8]), t[0].InterleaveHi(t[8])
-	c[2], c[3] = t[1].InterleaveLo(t[9]), t[1].InterleaveHi(t[9])
-	c[4], c[5] = t[2].InterleaveLo(t[10]), t[2].InterleaveHi(t[10])
-	c[6], c[7] = t[3].InterleaveLo(t[11]), t[3].InterleaveHi(t[11])
-	c[8], c[9] = t[4].InterleaveLo(t[12]), t[4].InterleaveHi(t[12])
-	c[10], c[11] = t[5].InterleaveLo(t[13]), t[5].InterleaveHi(t[13])
-	c[12], c[13] = t[6].InterleaveLo(t[14]), t[6].InterleaveHi(t[14])
-	c[14], c[15] = t[7].InterleaveLo(t[15]), t[7].InterleaveHi(t[15])
-	t[0], t[1] = c[0].InterleaveLo(c[8]), c[0].InterleaveHi(c[8])
-	t[2], t[3] = c[1].InterleaveLo(c[9]), c[1].InterleaveHi(c[9])
-	t[4], t[5] = c[2].InterleaveLo(c[10]), c[2].InterleaveHi(c[10])
-	t[6], t[7] = c[3].InterleaveLo(c[11]), c[3].InterleaveHi(c[11])
-	t[8], t[9] = c[4].InterleaveLo(c[12]), c[4].InterleaveHi(c[12])
-	t[10], t[11] = c[5].InterleaveLo(c[13]), c[5].InterleaveHi(c[13])
-	t[12], t[13] = c[6].InterleaveLo(c[14]), c[6].InterleaveHi(c[14])
-	t[14], t[15] = c[7].InterleaveLo(c[15]), c[7].InterleaveHi(c[15])
-	c[0], c[1] = t[0].InterleaveLo(t[8]), t[0].InterleaveHi(t[8])
-	c[2], c[3] = t[1].InterleaveLo(t[9]), t[1].InterleaveHi(t[9])
-	c[4], c[5] = t[2].InterleaveLo(t[10]), t[2].InterleaveHi(t[10])
-	c[6], c[7] = t[3].InterleaveLo(t[11]), t[3].InterleaveHi(t[11])
-	c[8], c[9] = t[4].InterleaveLo(t[12]), t[4].InterleaveHi(t[12])
-	c[10], c[11] = t[5].InterleaveLo(t[13]), t[5].InterleaveHi(t[13])
-	c[12], c[13] = t[6].InterleaveLo(t[14]), t[6].InterleaveHi(t[14])
-	c[14], c[15] = t[7].InterleaveLo(t[15]), t[7].InterleaveHi(t[15])
+	t0, t1 := r0.InterleaveLo(r8), r0.InterleaveHi(r8)
+	t2, t3 := r1.InterleaveLo(r9), r1.InterleaveHi(r9)
+	t4, t5 := r2.InterleaveLo(r10), r2.InterleaveHi(r10)
+	t6, t7 := r3.InterleaveLo(r11), r3.InterleaveHi(r11)
+	t8, t9 := r4.InterleaveLo(r12), r4.InterleaveHi(r12)
+	t10, t11 := r5.InterleaveLo(r13), r5.InterleaveHi(r13)
+	t12, t13 := r6.InterleaveLo(r14), r6.InterleaveHi(r14)
+	t14, t15 := r7.InterleaveLo(r15), r7.InterleaveHi(r15)
+	r0, r1 = t0.InterleaveLo(t8), t0.InterleaveHi(t8)
+	r2, r3 = t1.InterleaveLo(t9), t1.InterleaveHi(t9)
+	r4, r5 = t2.InterleaveLo(t10), t2.InterleaveHi(t10)
+	r6, r7 = t3.InterleaveLo(t11), t3.InterleaveHi(t11)
+	r8, r9 = t4.InterleaveLo(t12), t4.InterleaveHi(t12)
+	r10, r11 = t5.InterleaveLo(t13), t5.InterleaveHi(t13)
+	r12, r13 = t6.InterleaveLo(t14), t6.InterleaveHi(t14)
+	r14, r15 = t7.InterleaveLo(t15), t7.InterleaveHi(t15)
+	t0, t1 = r0.InterleaveLo(r8), r0.InterleaveHi(r8)
+	t2, t3 = r1.InterleaveLo(r9), r1.InterleaveHi(r9)
+	t4, t5 = r2.InterleaveLo(r10), r2.InterleaveHi(r10)
+	t6, t7 = r3.InterleaveLo(r11), r3.InterleaveHi(r11)
+	t8, t9 = r4.InterleaveLo(r12), r4.InterleaveHi(r12)
+	t10, t11 = r5.InterleaveLo(r13), r5.InterleaveHi(r13)
+	t12, t13 = r6.InterleaveLo(r14), r6.InterleaveHi(r14)
+	t14, t15 = r7.InterleaveLo(r15), r7.InterleaveHi(r15)
+	r0, r1 = t0.InterleaveLo(t8), t0.InterleaveHi(t8)
+	r2, r3 = t1.InterleaveLo(t9), t1.InterleaveHi(t9)
+	r4, r5 = t2.InterleaveLo(t10), t2.InterleaveHi(t10)
+	r6, r7 = t3.InterleaveLo(t11), t3.InterleaveHi(t11)
+	r8, r9 = t4.InterleaveLo(t12), t4.InterleaveHi(t12)
+	r10, r11 = t5.InterleaveLo(t13), t5.InterleaveHi(t13)
+	r12, r13 = t6.InterleaveLo(t14), t6.InterleaveHi(t14)
+	r14, r15 = t7.InterleaveLo(t15), t7.InterleaveHi(t15)
 	changed := false
-	for i := 0; i < 12; i += 4 {
-		v := (*[8]u8x16)(c[i:])
-		mask, steep := edgeMasks(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], e)
-		if mask.None() {
-			continue
-		}
-		v[2], v[3], v[4], v[5] = filterInner(v[2], v[3], v[4], v[5], mask, steep)
+	if mask, steep := edgeMasks(r0, r1, r2, r3, r4, r5, r6, r7, inner); !mask.None() {
+		r2, r3, r4, r5 = filterInner(r2, r3, r4, r5, mask, steep)
 		changed = true
 	}
-	if !changed {
-		return
+	if mask, steep := edgeMasks(r4, r5, r6, r7, r8, r9, r10, r11, inner); !mask.None() {
+		r6, r7, r8, r9 = filterInner(r6, r7, r8, r9, mask, steep)
+		changed = true
 	}
-	t[0], t[1] = c[0].InterleaveLo(c[8]), c[0].InterleaveHi(c[8])
-	t[2], t[3] = c[1].InterleaveLo(c[9]), c[1].InterleaveHi(c[9])
-	t[4], t[5] = c[2].InterleaveLo(c[10]), c[2].InterleaveHi(c[10])
-	t[6], t[7] = c[3].InterleaveLo(c[11]), c[3].InterleaveHi(c[11])
-	t[8], t[9] = c[4].InterleaveLo(c[12]), c[4].InterleaveHi(c[12])
-	t[10], t[11] = c[5].InterleaveLo(c[13]), c[5].InterleaveHi(c[13])
-	t[12], t[13] = c[6].InterleaveLo(c[14]), c[6].InterleaveHi(c[14])
-	t[14], t[15] = c[7].InterleaveLo(c[15]), c[7].InterleaveHi(c[15])
-	c[0], c[1] = t[0].InterleaveLo(t[8]), t[0].InterleaveHi(t[8])
-	c[2], c[3] = t[1].InterleaveLo(t[9]), t[1].InterleaveHi(t[9])
-	c[4], c[5] = t[2].InterleaveLo(t[10]), t[2].InterleaveHi(t[10])
-	c[6], c[7] = t[3].InterleaveLo(t[11]), t[3].InterleaveHi(t[11])
-	c[8], c[9] = t[4].InterleaveLo(t[12]), t[4].InterleaveHi(t[12])
-	c[10], c[11] = t[5].InterleaveLo(t[13]), t[5].InterleaveHi(t[13])
-	c[12], c[13] = t[6].InterleaveLo(t[14]), t[6].InterleaveHi(t[14])
-	c[14], c[15] = t[7].InterleaveLo(t[15]), t[7].InterleaveHi(t[15])
-	t[0], t[1] = c[0].InterleaveLo(c[8]), c[0].InterleaveHi(c[8])
-	t[2], t[3] = c[1].InterleaveLo(c[9]), c[1].InterleaveHi(c[9])
-	t[4], t[5] = c[2].InterleaveLo(c[10]), c[2].InterleaveHi(c[10])
-	t[6], t[7] = c[3].InterleaveLo(c[11]), c[3].InterleaveHi(c[11])
-	t[8], t[9] = c[4].InterleaveLo(c[12]), c[4].InterleaveHi(c[12])
-	t[10], t[11] = c[5].InterleaveLo(c[13]), c[5].InterleaveHi(c[13])
-	t[12], t[13] = c[6].InterleaveLo(c[14]), c[6].InterleaveHi(c[14])
-	t[14], t[15] = c[7].InterleaveLo(c[15]), c[7].InterleaveHi(c[15])
-	c[0], c[1] = t[0].InterleaveLo(t[8]), t[0].InterleaveHi(t[8])
-	c[2], c[3] = t[1].InterleaveLo(t[9]), t[1].InterleaveHi(t[9])
-	c[4], c[5] = t[2].InterleaveLo(t[10]), t[2].InterleaveHi(t[10])
-	c[6], c[7] = t[3].InterleaveLo(t[11]), t[3].InterleaveHi(t[11])
-	c[8], c[9] = t[4].InterleaveLo(t[12]), t[4].InterleaveHi(t[12])
-	c[10], c[11] = t[5].InterleaveLo(t[13]), t[5].InterleaveHi(t[13])
-	c[12], c[13] = t[6].InterleaveLo(t[14]), t[6].InterleaveHi(t[14])
-	c[14], c[15] = t[7].InterleaveLo(t[15]), t[7].InterleaveHi(t[15])
-	storeAt(p, 0, c[0])
-	storeAt(p, stride, c[1])
-	storeAt(p, 2*stride, c[2])
-	storeAt(p, 3*stride, c[3])
-	storeAt(p, 4*stride, c[4])
-	storeAt(p, 5*stride, c[5])
-	storeAt(p, 6*stride, c[6])
-	storeAt(p, 7*stride, c[7])
-	storeAt(p, 8*stride, c[8])
-	storeAt(p, 9*stride, c[9])
-	storeAt(p, 10*stride, c[10])
-	storeAt(p, 11*stride, c[11])
-	storeAt(p, 12*stride, c[12])
-	storeAt(p, 13*stride, c[13])
-	storeAt(p, 14*stride, c[14])
-	storeAt(p, 15*stride, c[15])
+	if mask, steep := edgeMasks(r8, r9, r10, r11, r12, r13, r14, r15, inner); !mask.None() {
+		r10, r11, r12, r13 = filterInner(r10, r11, r12, r13, mask, steep)
+		changed = true
+	}
+	if changed {
+		t0, t1 = r0.InterleaveLo(r8), r0.InterleaveHi(r8)
+		t2, t3 = r1.InterleaveLo(r9), r1.InterleaveHi(r9)
+		t4, t5 = r2.InterleaveLo(r10), r2.InterleaveHi(r10)
+		t6, t7 = r3.InterleaveLo(r11), r3.InterleaveHi(r11)
+		t8, t9 = r4.InterleaveLo(r12), r4.InterleaveHi(r12)
+		t10, t11 = r5.InterleaveLo(r13), r5.InterleaveHi(r13)
+		t12, t13 = r6.InterleaveLo(r14), r6.InterleaveHi(r14)
+		t14, t15 = r7.InterleaveLo(r15), r7.InterleaveHi(r15)
+		r0, r1 = t0.InterleaveLo(t8), t0.InterleaveHi(t8)
+		r2, r3 = t1.InterleaveLo(t9), t1.InterleaveHi(t9)
+		r4, r5 = t2.InterleaveLo(t10), t2.InterleaveHi(t10)
+		r6, r7 = t3.InterleaveLo(t11), t3.InterleaveHi(t11)
+		r8, r9 = t4.InterleaveLo(t12), t4.InterleaveHi(t12)
+		r10, r11 = t5.InterleaveLo(t13), t5.InterleaveHi(t13)
+		r12, r13 = t6.InterleaveLo(t14), t6.InterleaveHi(t14)
+		r14, r15 = t7.InterleaveLo(t15), t7.InterleaveHi(t15)
+		t0, t1 = r0.InterleaveLo(r8), r0.InterleaveHi(r8)
+		t2, t3 = r1.InterleaveLo(r9), r1.InterleaveHi(r9)
+		t4, t5 = r2.InterleaveLo(r10), r2.InterleaveHi(r10)
+		t6, t7 = r3.InterleaveLo(r11), r3.InterleaveHi(r11)
+		t8, t9 = r4.InterleaveLo(r12), r4.InterleaveHi(r12)
+		t10, t11 = r5.InterleaveLo(r13), r5.InterleaveHi(r13)
+		t12, t13 = r6.InterleaveLo(r14), r6.InterleaveHi(r14)
+		t14, t15 = r7.InterleaveLo(r15), r7.InterleaveHi(r15)
+		r0, r1 = t0.InterleaveLo(t8), t0.InterleaveHi(t8)
+		r2, r3 = t1.InterleaveLo(t9), t1.InterleaveHi(t9)
+		r4, r5 = t2.InterleaveLo(t10), t2.InterleaveHi(t10)
+		r6, r7 = t3.InterleaveLo(t11), t3.InterleaveHi(t11)
+		r8, r9 = t4.InterleaveLo(t12), t4.InterleaveHi(t12)
+		r10, r11 = t5.InterleaveLo(t13), t5.InterleaveHi(t13)
+		r12, r13 = t6.InterleaveLo(t14), t6.InterleaveHi(t14)
+		r14, r15 = t7.InterleaveLo(t15), t7.InterleaveHi(t15)
+	} else {
+		r0 = loadAt(p, 0)
+		r1 = loadAt(p, 1*stride)
+		r2 = loadAt(p, 2*stride)
+		r3 = loadAt(p, 3*stride)
+		r4 = loadAt(p, 4*stride)
+		r5 = loadAt(p, 5*stride)
+		r6 = loadAt(p, 6*stride)
+		r7 = loadAt(p, 7*stride)
+		r8 = loadAt(p, 8*stride)
+		r9 = loadAt(p, 9*stride)
+		r10 = loadAt(p, 10*stride)
+		r11 = loadAt(p, 11*stride)
+		r12 = loadAt(p, 12*stride)
+		r13 = loadAt(p, 13*stride)
+		r14 = loadAt(p, 14*stride)
+		r15 = loadAt(p, 15*stride)
+	}
+	if top {
+		p3, p2 := loadAt(above, 0), loadAt(above, stride)
+		p1, p0 := loadAt(above, 2*stride), loadAt(above, 3*stride)
+		if mask, steep := edgeMasks(p3, p2, p1, p0, r0, r1, r2, r3, outer); !mask.None() {
+			p2, p1, p0, r0, r1, r2 = filterOuter(p2, p1, p0, r0, r1, r2, mask, steep)
+			storeAt(above, stride, p2)
+			storeAt(above, 2*stride, p1)
+			storeAt(above, 3*stride, p0)
+		}
+	}
+	if mask, steep := edgeMasks(r0, r1, r2, r3, r4, r5, r6, r7, inner); !mask.None() {
+		r2, r3, r4, r5 = filterInner(r2, r3, r4, r5, mask, steep)
+	}
+	if mask, steep := edgeMasks(r4, r5, r6, r7, r8, r9, r10, r11, inner); !mask.None() {
+		r6, r7, r8, r9 = filterInner(r6, r7, r8, r9, mask, steep)
+	}
+	if mask, steep := edgeMasks(r8, r9, r10, r11, r12, r13, r14, r15, inner); !mask.None() {
+		r10, r11, r12, r13 = filterInner(r10, r11, r12, r13, mask, steep)
+	}
+	storeAt(p, 0, r0)
+	storeAt(p, 1*stride, r1)
+	storeAt(p, 2*stride, r2)
+	storeAt(p, 3*stride, r3)
+	storeAt(p, 4*stride, r4)
+	storeAt(p, 5*stride, r5)
+	storeAt(p, 6*stride, r6)
+	storeAt(p, 7*stride, r7)
+	storeAt(p, 8*stride, r8)
+	storeAt(p, 9*stride, r9)
+	storeAt(p, 10*stride, r10)
+	storeAt(p, 11*stride, r11)
+	storeAt(p, 12*stride, r12)
+	storeAt(p, 13*stride, r13)
+	storeAt(p, 14*stride, r14)
+	storeAt(p, 15*stride, r15)
 }
 
 // transpose8x8x2 transposes the 8x8 matrices in the low and high halves.
@@ -255,7 +294,9 @@ func edgeMasks(p3, p2, p1, p0, q0, q1, q2, q3 u8x16, e Edge) (mask, steep archsi
 	across := x.AddSaturated(x).AddSaturated(half)
 	over := across.SubSaturated(archsimd.BroadcastUint8x16(e.Limit)).
 		Or(side.SubSaturated(archsimd.BroadcastUint8x16(e.Interior)))
-	mask = over.Equal(zero)
+	// Where across is 0, p0 is q0, and p1 and q1 differ by at most 1. All changes
+	// round to 0 then, so flat areas need no filtering.
+	mask = over.Equal(zero).And(across.Equal(zero).Not())
 	steep = near.SubSaturated(archsimd.BroadcastUint8x16(e.Variance)).Equal(zero).Not()
 	return
 }
@@ -289,20 +330,7 @@ func filterOuter(p2, p1, p0, q0, q1, q2 u8x16, mask, steep archsimd.Mask8x16) (_
 	sq0 = sq0.SubSaturated(shiftRight3(weak.AddSaturated(archsimd.BroadcastInt8x16(4))))
 
 	flat := a.AndNot(st)
-	lo, hi := flat.ExtendToInt16(), flat.HiToLo().ExtendToInt16()
-	lo9, hi9 := lo.ShiftAllLeft(3).Add(lo), hi.ShiftAllLeft(3).Add(hi)
-	round := archsimd.BroadcastInt16x8(63)
-	lo, hi = lo9.Add(round), hi9.Add(round)
-	a3 := narrow8(lo.ShiftAllRight(7), hi.ShiftAllRight(7))
-	lo, hi = lo.Add(lo9), hi.Add(hi9)
-	a2 := narrow8(lo.ShiftAllRight(7), hi.ShiftAllRight(7))
-	lo, hi = lo.Add(lo9), hi.Add(hi9)
-	a1 := narrow8(lo.ShiftAllRight(7), hi.ShiftAllRight(7))
+	a1, a2, a3 := outerSteps(flat)
 	return fromSigned(sp2.AddSaturated(a3)), fromSigned(sp1.AddSaturated(a2)), fromSigned(sp0.AddSaturated(a1)),
 		fromSigned(sq0.SubSaturated(a1)), fromSigned(sq1.SubSaturated(a2)), fromSigned(sq2.SubSaturated(a3))
-}
-
-// narrow8 joins values that fit in eight bits.
-func narrow8(lo, hi i16x8) i8x16 {
-	return lo.TruncToInt8().ToBits().ReshapeToUint64s().InterleaveLo(hi.TruncToInt8().ToBits().ReshapeToUint64s()).ReshapeToUint8s().BitsToInt8()
 }

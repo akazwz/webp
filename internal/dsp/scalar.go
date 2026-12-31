@@ -290,6 +290,21 @@ func filterScalar(p []byte, step, next int, e Edge) {
 	}
 }
 
+func filterLumaScalar(p []byte, o, stride int, top bool, outer, inner Edge) {
+	for i := 0; i < 12; i += 4 {
+		filterScalar(p[o+i:], 1, stride, inner)
+		filterScalar(p[o+i+8*stride:], 1, stride, inner)
+	}
+	if top {
+		filterScalar(p[o-4*stride:], stride, 1, outer)
+		filterScalar(p[o-4*stride+8:], stride, 1, outer)
+	}
+	for i := 0; i < 12; i += 4 {
+		filterScalar(p[o+i*stride:], stride, 1, inner)
+		filterScalar(p[o+i*stride+8:], stride, 1, inner)
+	}
+}
+
 func bins4Scalar(c *[4]Block) {
 	for b := range c {
 		for i, v := range c[b] {

@@ -1,10 +1,10 @@
 package vp8
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"math/bits"
-	"runtime"
 
 	"github.com/akazwz/webp/internal/dsp"
 )
@@ -44,6 +44,9 @@ func firstPartition(data []byte) int { return int(data[0])>>5 | int(data[1])<<3 
 type decoder struct {
 	pic        *Picture
 	finish     func(luma, u, v []byte)
+	first      int // the row of macroblocks that pic starts with
+	emit       func(p *Picture, first, from, to int)
+	height     int
 	mbW, mbH   int
 	r          boolReader    // first partition
 	partitions [8]boolReader // coefficients
@@ -87,39 +90,96 @@ type decodedMB struct {
 	skip    bool
 }
 
-// Decode decodes a frame. It calls finish, unless that is nil, for ranges of rows
-// that together cover the planes, once nothing else accesses them. The rows count
-// macroblocks, but for the filter's sake they end a few samples early.
-func Decode(data []byte, finish func(luma, u, v []byte)) (*Picture, error) {
+// Decode decodes a frame into a picture from newPicture. It calls finish, unless
+// that is nil, for ranges of rows that together cover the planes, once nothing
+// else accesses them. The rows count macroblocks, but for the filter's sake they
+// end a few samples early.
+func Decode(data []byte, newPicture func(width, height int) *Picture, finish func(luma, u, v []byte)) (*Picture, error) {
 	width, height, err := DecodeConfig(data, int64(len(data)))
 	if err != nil {
 		return nil, err
 	}
+	d, err := newDecoder(data, width, height)
+	if err != nil {
+		return nil, err
+	}
+	d.pic, d.finish = newPicture(width, height), finish
+	if Parallel(data, width, height) {
+		err = d.decodeParallel()
+	} else {
+		err = d.decodeRows()
+	}
+	if err != nil {
+		d.pic.Release()
+		return nil, err
+	}
+	return d.pic, nil
+}
+
+// windowRows is how many rows of macroblocks DecodeRows keeps. A few fit in the
+// cache.
+const windowRows = 5
+
+// DecodeRows is Decode for a single goroutine that needs each row only once. It
+// calls emit for ranges of rows of the image that follow on each other. Those are
+// final, like the rows of chroma next to them. Row y of the image is row y-first
+// of the picture, which is valid until emit returns.
+func DecodeRows(data []byte, emit func(p *Picture, first, from, to int)) error {
+	width, height, err := DecodeConfig(data, int64(len(data)))
+	if err != nil {
+		return err
+	}
+	d, err := newDecoder(data, width, height)
+	if err != nil {
+		return err
+	}
+	d.pic, d.emit = AcquirePicture(width, 16*min(windowRows, d.mbH)), emit
+	defer d.pic.Release()
+	return d.decodeRows()
+}
+
+func newDecoder(data []byte, width, height int) (*decoder, error) {
 	first := firstPartition(data)
 	data = data[headerSize:]
 	if first >= len(data) {
 		return nil, errTruncated
 	}
-	d := &decoder{r: newBoolReader(data[:first]), finish: finish}
+	d := &decoder{r: newBoolReader(data[:first]), height: height, mbW: (width + 15) >> 4, mbH: (height + 15) >> 4}
 	if !d.r.valid() {
 		return nil, errFormat
 	}
 	if err := d.header(data[first:]); err != nil {
 		return nil, err
 	}
-	d.pic = NewPicture(width, height)
-	d.mbW, d.mbH = d.pic.mbW(), d.pic.mbH()
 	d.topModes = make([]uint8, 4*d.mbW)
 	d.topCtx = make([]contexts, d.mbW)
-	if d.mbW*d.mbH >= minParallelMBs && runtime.GOMAXPROCS(0) > 1 {
-		err = d.decodeParallel()
-	} else {
-		err = d.decodeRows()
+	return d, nil
+}
+
+// slide makes room for row y. The one above stays, as filtering changes it, and as
+// its last rows have not been emitted.
+func (d *decoder) slide(y int) {
+	if d.emit == nil || y-d.first < windowRows {
+		return
 	}
-	if err != nil {
-		return nil, err
+	n := 16 * d.pic.Stride()
+	copy(d.pic.Y[:n], d.pic.Y[(windowRows-1)*n:])
+	copy(d.pic.U[:n/4], d.pic.U[(windowRows-1)*n/4:])
+	copy(d.pic.V[:n/4], d.pic.V[(windowRows-1)*n/4:])
+	d.first = y - 1
+}
+
+// emitRow emits what is final after row y. Filtering the next one changes up to
+// three samples above it, and inspects a fourth one. Odd rows of luma need the
+// row of chroma below, so the last one that is ready is 16*y+5, with 8*y+3.
+func (d *decoder) emitRow(y int) {
+	from, to := max(16*y-10, 0), 16*y+6
+	if y == d.mbH-1 {
+		to = d.height
 	}
-	return d.pic, nil
+	if from < to {
+		d.emit(d.pic, 16*d.first, from, to)
+	}
 }
 
 // decodeRows decodes the macroblocks one after the other.
@@ -127,9 +187,15 @@ func (d *decoder) decodeRows() error {
 	// Prediction uses unfiltered samples of the row above, so filtering lags
 	// behind and saved rows stand in for the picture.
 	rec := d.newReconstructor(newTopRow(d.mbW))
+	if d.filtering && !d.simpleFilter && dsp.HasBlockFilter() {
+		rec.filter = new(dsp.BlockFilter)
+		rec.place = dsp.Placement{Y: d.pic.Y, U: d.pic.U, V: d.pic.V, Stride: d.pic.Stride(), StrideC: d.pic.Stride() / 2}
+		d.filtering = false // nothing is left to do for rows
+	}
 	mbs := make([]decodedMB, d.mbW)
 	var res residual
 	for y := range d.mbH {
+		d.slide(y)
 		d.leftModes, d.leftCtx = [4]uint8{}, contexts{}
 		r := d.partition(y)
 		for x := range mbs {
@@ -149,6 +215,9 @@ func (d *decoder) decodeRows() error {
 func (d *decoder) finishRow(mbs []decodedMB, y int) {
 	if d.filtering {
 		d.filterRow(mbs, y)
+	}
+	if d.emit != nil {
+		d.emitRow(y)
 	}
 	if d.finish == nil {
 		return
@@ -322,47 +391,47 @@ func (d *decoder) readModes(mb *decodedMB, x int) {
 	}
 	if d.updateMap {
 		av := uint(avail) & 63
-		split := (rng * uint32(d.treeProbs[0])) >> 8
-		var s uint32
-		if uint32(value>>av) > split {
-			value -= uint64(split+1) << av
-			s = rng - split
+		mid := split(rng, d.treeProbs[0])
+		var s uint64
+		if uint32(value>>av) > uint32(mid) {
+			value -= (mid + 1) << av
+			s = width(rng) - mid
 			mb.segment = 2
 		} else {
-			s = split + 1
+			s = mid + 1
 		}
-		last = bits.LeadingZeros32(s) - 24
-		rng = s<<(uint(last)&7) - 1
+		last = renormShift(s)
+		rng = renorm(s, last)
 		avail -= last
 
 		av = uint(avail) & 63
-		split = (rng * uint32(d.treeProbs[1+mb.segment>>1])) >> 8
-		if uint32(value>>av) > split {
-			value -= uint64(split+1) << av
-			s = rng - split
+		mid = split(rng, d.treeProbs[1+mb.segment>>1])
+		if uint32(value>>av) > uint32(mid) {
+			value -= (mid + 1) << av
+			s = width(rng) - mid
 			mb.segment++
 		} else {
-			s = split + 1
+			s = mid + 1
 		}
-		last = bits.LeadingZeros32(s) - 24
-		rng = s<<(uint(last)&7) - 1
+		last = renormShift(s)
+		rng = renorm(s, last)
 		avail -= last
 	}
 
 	mb.skip = false
 	if d.useSkip {
 		av := uint(avail) & 63
-		split := (rng * uint32(d.skipProb)) >> 8
-		var s uint32
-		if uint32(value>>av) > split {
-			value -= uint64(split+1) << av
-			s = rng - split
+		mid := split(rng, d.skipProb)
+		var s uint64
+		if uint32(value>>av) > uint32(mid) {
+			value -= (mid + 1) << av
+			s = width(rng) - mid
 			mb.skip = true
 		} else {
-			s = split + 1
+			s = mid + 1
 		}
-		last = bits.LeadingZeros32(s) - 24
-		rng = s<<(uint(last)&7) - 1
+		last = renormShift(s)
+		rng = renorm(s, last)
 		avail -= last
 	}
 
@@ -376,18 +445,18 @@ func (d *decoder) readModes(mb *decodedMB, x int) {
 		}
 	}
 	av := uint(avail) & 63
-	split := (rng * 145) >> 8
-	var s uint32
-	if uint32(value>>av) > split {
-		value -= uint64(split+1) << av
-		s = rng - split
+	mid := split(rng, 145)
+	var s uint64
+	if uint32(value>>av) > uint32(mid) {
+		value -= (mid + 1) << av
+		s = width(rng) - mid
 		mb.is4x4 = false
 	} else {
-		s = split + 1
+		s = mid + 1
 		mb.is4x4 = true
 	}
-	last = bits.LeadingZeros32(s) - 24
-	rng = s<<(uint(last)&7) - 1
+	last = renormShift(s)
+	rng = renorm(s, last)
 	avail -= last
 
 	top := d.topModes[4*x:][:4]
@@ -408,18 +477,18 @@ func (d *decoder) readModes(mb *decodedMB, x int) {
 				}
 				av := uint(avail) & 63
 				next := &modeTree[node]
-				split := (rng * uint32(p[node])) >> 8
-				var s uint32
-				if uint32(value>>av) > split {
-					value -= uint64(split+1) << av
-					s = rng - split
+				mid := split(rng, p[node])
+				var s uint64
+				if uint32(value>>av) > uint32(mid) {
+					value -= (mid + 1) << av
+					s = width(rng) - mid
 					node = next[1]
 				} else {
-					s = split + 1
+					s = mid + 1
 					node = next[0]
 				}
-				last = bits.LeadingZeros32(s) - 24
-				rng = s<<(uint(last)&7) - 1
+				last = renormShift(s)
+				rng = renorm(s, last)
 				avail -= last
 			}
 			mode := uint8(^node)
@@ -438,42 +507,42 @@ func (d *decoder) readModes(mb *decodedMB, x int) {
 		}
 		av := uint(avail) & 63
 		mode := uint8(modeDC)
-		split := (rng * 156) >> 8
-		if uint32(value>>av) > split {
-			value -= uint64(split+1) << av
-			s := rng - split
-			last = bits.LeadingZeros32(s) - 24
-			rng = s<<(uint(last)&7) - 1
+		mid := split(rng, 156)
+		if uint32(value>>av) > uint32(mid) {
+			value -= (mid + 1) << av
+			s := width(rng) - mid
+			last = renormShift(s)
+			rng = renorm(s, last)
 			avail -= last
 			mode = modeH
 			av = uint(avail) & 63
-			split = rng >> 1
-			if uint32(value>>av) > split {
-				value -= uint64(split+1) << av
-				s = rng - split
+			mid = width(rng) >> 1
+			if uint32(value>>av) > uint32(mid) {
+				value -= (mid + 1) << av
+				s = width(rng) - mid
 				mode = modeTM
 			} else {
-				s = split + 1
+				s = mid + 1
 			}
-			last = bits.LeadingZeros32(s) - 24
-			rng = s<<(uint(last)&7) - 1
+			last = renormShift(s)
+			rng = renorm(s, last)
 			avail -= last
 		} else {
-			s := split + 1
-			last = bits.LeadingZeros32(s) - 24
-			rng = s<<(uint(last)&7) - 1
+			s := mid + 1
+			last = renormShift(s)
+			rng = renorm(s, last)
 			avail -= last
 			av = uint(avail) & 63
-			split = (rng * 163) >> 8
-			if uint32(value>>av) > split {
-				value -= uint64(split+1) << av
-				s = rng - split
+			mid = split(rng, 163)
+			if uint32(value>>av) > uint32(mid) {
+				value -= (mid + 1) << av
+				s = width(rng) - mid
 				mode = modeV
 			} else {
-				s = split + 1
+				s = mid + 1
 			}
-			last = bits.LeadingZeros32(s) - 24
-			rng = s<<(uint(last)&7) - 1
+			last = renormShift(s)
+			rng = renorm(s, last)
 			avail -= last
 		}
 		mb.modes[0] = mode
@@ -492,45 +561,45 @@ func (d *decoder) readModes(mb *decodedMB, x int) {
 		}
 	}
 	av = uint(avail) & 63
-	split = (rng * 142) >> 8
-	if uint32(value>>av) > split {
-		value -= uint64(split+1) << av
-		s := rng - split
-		last = bits.LeadingZeros32(s) - 24
-		rng = s<<(uint(last)&7) - 1
+	mid = split(rng, 142)
+	if uint32(value>>av) > uint32(mid) {
+		value -= (mid + 1) << av
+		s := width(rng) - mid
+		last = renormShift(s)
+		rng = renorm(s, last)
 		avail -= last
 		mb.modeUV = modeV
 		av = uint(avail) & 63
-		split = (rng * 114) >> 8
-		if uint32(value>>av) > split {
-			value -= uint64(split+1) << av
-			s = rng - split
-			last = bits.LeadingZeros32(s) - 24
-			rng = s<<(uint(last)&7) - 1
+		mid = split(rng, 114)
+		if uint32(value>>av) > uint32(mid) {
+			value -= (mid + 1) << av
+			s = width(rng) - mid
+			last = renormShift(s)
+			rng = renorm(s, last)
 			avail -= last
 			mb.modeUV = modeH
 			av = uint(avail) & 63
-			split = (rng * 183) >> 8
-			if uint32(value>>av) > split {
-				value -= uint64(split+1) << av
-				s = rng - split
+			mid = split(rng, 183)
+			if uint32(value>>av) > uint32(mid) {
+				value -= (mid + 1) << av
+				s = width(rng) - mid
 				mb.modeUV = modeTM
 			} else {
-				s = split + 1
+				s = mid + 1
 			}
-			last = bits.LeadingZeros32(s) - 24
-			rng = s<<(uint(last)&7) - 1
+			last = renormShift(s)
+			rng = renorm(s, last)
 			avail -= last
 		} else {
-			s = split + 1
-			last = bits.LeadingZeros32(s) - 24
-			rng = s<<(uint(last)&7) - 1
+			s = mid + 1
+			last = renormShift(s)
+			rng = renorm(s, last)
 			avail -= last
 		}
 	} else {
-		s = split + 1
-		last = bits.LeadingZeros32(s) - 24
-		rng = s<<(uint(last)&7) - 1
+		s = mid + 1
+		last = renormShift(s)
+		rng = renorm(s, last)
 		avail -= last
 	}
 	r.pos, r.value, r.n, r.rng, r.last = pos, value, avail, rng, last
@@ -593,18 +662,18 @@ func (d *decoder) readCoefficientsWithCtx(r *boolReader, mb *decodedMB, res *res
 			}
 		}
 		av := uint(avail) & 63
-		split := (rng * uint32(dcProbs[0][ctx][0])) >> 8
-		if uint32(value>>av) <= split {
-			s := split + 1
-			last = bits.LeadingZeros32(s) - 24
-			rng = s<<(uint(last)&7) - 1
+		mid := split(rng, dcProbs[0][ctx][0])
+		if uint32(value>>av) <= uint32(mid) {
+			s := mid + 1
+			last = renormShift(s)
+			rng = renorm(s, last)
 			avail -= last
 			top[contextDC], left[contextDC] = 0, 0
 		} else {
-			value -= uint64(split+1) << av
-			s := rng - split
-			shift := bits.LeadingZeros32(s) - 24
-			rng = s<<(uint(shift)&7) - 1
+			value -= (mid + 1) << av
+			s := width(rng) - mid
+			shift := renormShift(s)
+			rng = renorm(s, shift)
 			avail -= shift
 			var dc, out block
 			_, _, pos, value, avail, rng, last = readBlockBody(dcProbs, data, pos, value, avail, rng, 0, ctx, q.y2[0], q.y2[1], &dc)
@@ -643,19 +712,19 @@ func (d *decoder) readCoefficientsWithCtx(r *boolReader, mb *decodedMB, res *res
 				}
 			}
 			av := uint(avail) & 63
-			split := (rng * uint32(lumaEOB[ctx][0])) >> 8
-			if uint32(value>>av) <= split {
-				s := split + 1
-				last = bits.LeadingZeros32(s) - 24
-				rng = s<<(uint(last)&7) - 1
+			mid := split(rng, lumaEOB[ctx][0])
+			if uint32(value>>av) <= uint32(mid) {
+				s := mid + 1
+				last = renormShift(s)
+				rng = renorm(s, last)
 				avail -= last
 				top[bx], lCtx = 0, 0
 				continue
 			}
-			value -= uint64(split+1) << av
-			s := rng - split
-			shift := bits.LeadingZeros32(s) - 24
-			rng = s<<(uint(shift)&7) - 1
+			value -= (mid + 1) << av
+			s := width(rng) - mid
+			shift := renormShift(s)
+			rng = renorm(s, shift)
 			avail -= shift
 			var end int
 			var wide bool
@@ -694,19 +763,19 @@ func (d *decoder) readCoefficientsWithCtx(r *boolReader, mb *decodedMB, res *res
 					}
 				}
 				av := uint(avail) & 63
-				split := (rng * uint32(chromaEOB[ctx][0])) >> 8
-				if uint32(value>>av) <= split {
-					s := split + 1
-					last = bits.LeadingZeros32(s) - 24
-					rng = s<<(uint(last)&7) - 1
+				mid := split(rng, chromaEOB[ctx][0])
+				if uint32(value>>av) <= uint32(mid) {
+					s := mid + 1
+					last = renormShift(s)
+					rng = renorm(s, last)
 					avail -= last
 					top[4+c+bx], lCtx = 0, 0
 					continue
 				}
-				value -= uint64(split+1) << av
-				s := rng - split
-				shift := bits.LeadingZeros32(s) - 24
-				rng = s<<(uint(shift)&7) - 1
+				value -= (mid + 1) << av
+				s := width(rng) - mid
+				shift := renormShift(s)
+				rng = renorm(s, shift)
 				avail -= shift
 				var end int
 				var wide bool
@@ -734,7 +803,7 @@ func (d *decoder) readCoefficientsWithCtx(r *boolReader, mb *decodedMB, res *res
 // non-EOB flag has already been consumed. A single inline 32-bit refill at the
 // top of each iteration guarantees >= 24 bits (enough for p[1], p[2], sign,
 // and p[0], at most 22 bits) with zero function calls in the hot path.
-func readBlockBody(probs *[17][4][16]uint8, data []byte, pos int, value uint64, avail int, rng uint32, n int, ctx uint8, q0, q1 int32, out *block) (int, bool, int, uint64, int, uint32, int) {
+func readBlockBody(probs *[17][4][16]uint8, data []byte, pos int, value uint64, avail int, rng uint64, n int, ctx uint8, q0, q1 int32, out *block) (int, bool, int, uint64, int, uint64, int) {
 	dataLen := len(data)
 	p := &probs[n][ctx]
 	wide := false
@@ -750,11 +819,11 @@ func readBlockBody(probs *[17][4][16]uint8, data []byte, pos int, value uint64, 
 		}
 		// Is the coefficient zero?
 		av := uint(avail) & 63
-		split := (rng * uint32(p[1])) >> 8
-		if uint32(value>>av) <= split {
-			s := split + 1
-			shift := bits.LeadingZeros32(s) - 24
-			rng = s<<(uint(shift)&7) - 1
+		mid := split(rng, p[1])
+		if uint32(value>>av) <= uint32(mid) {
+			s := mid + 1
+			shift := renormShift(s)
+			rng = renorm(s, shift)
 			avail -= shift
 			n++
 			if n == 16 {
@@ -763,41 +832,40 @@ func readBlockBody(probs *[17][4][16]uint8, data []byte, pos int, value uint64, 
 			p = &probs[n][0]
 			continue
 		}
-		value -= uint64(split+1) << av
-		s := rng - split
-		shift := bits.LeadingZeros32(s) - 24
-		rng = s<<(uint(shift)&7) - 1
+		value -= (mid + 1) << av
+		s := width(rng) - mid
+		shift := renormShift(s)
+		rng = renorm(s, shift)
 		avail -= shift
 
 		// Is it larger than one?
 		av = uint(avail) & 63
-		split = (rng * uint32(p[2])) >> 8
+		mid = split(rng, p[2])
 		var c int16
-		if uint32(value>>av) <= split {
-			s = split + 1
-			shift = bits.LeadingZeros32(s) - 24
-			rng = s<<(uint(shift)&7) - 1
+		if uint32(value>>av) <= uint32(mid) {
+			s = mid + 1
+			shift = renormShift(s)
+			rng = renorm(s, shift)
 			avail -= shift
 			p = &probs[n+1][1]
 			// Sign bit (prob=128): rng <= 253 so shift is guaranteed to be 1.
 			// Since |v| == 1 and max quantizer <= 264 << 2200, skip multiply & wide check.
 			av = uint(avail) & 63
-			split = rng >> 1
-			v8 := uint32(value >> av)
-			mask := uint32(int32(split-v8) >> 31)
-			value -= uint64((split+1)&mask) << av
+			mid = width(rng) >> 1
+			mask := uint64(int64(int32(uint32(mid)-uint32(value>>av)) >> 31))
+			value -= ((mid + 1) & mask) << av
 			avail--
-			rng = (rng + mask) | 1
+			rng = fromWidth((width(rng) + mask) | 1)
 			qv := q1
 			if n == 0 {
 				qv = q0
 			}
 			c = int16((qv ^ int32(mask)) - int32(mask))
 		} else {
-			value -= uint64(split+1) << av
-			s = rng - split
-			shift = bits.LeadingZeros32(s) - 24
-			rng = s<<(uint(shift)&7) - 1
+			value -= (mid + 1) << av
+			s = width(rng) - mid
+			shift = renormShift(s)
+			rng = renorm(s, shift)
 			avail -= shift
 			// Ensure >= 24 bits for inline v in [2..4] (at most 3 bools = 21 bits + 1 sign bit).
 			if avail < 24 {
@@ -811,39 +879,39 @@ func readBlockBody(probs *[17][4][16]uint8, data []byte, pos int, value uint64, 
 			}
 			var v int32
 			av = uint(avail) & 63
-			split = (rng * uint32(p[3])) >> 8
-			if uint32(value>>av) <= split {
-				s = split + 1
-				shift = bits.LeadingZeros32(s) - 24
-				rng = s<<(uint(shift)&7) - 1
+			mid = split(rng, p[3])
+			if uint32(value>>av) <= uint32(mid) {
+				s = mid + 1
+				shift = renormShift(s)
+				rng = renorm(s, shift)
 				avail -= shift
 				av = uint(avail) & 63
-				split = (rng * uint32(p[4])) >> 8
-				if uint32(value>>av) <= split {
-					s = split + 1
-					shift = bits.LeadingZeros32(s) - 24
-					rng = s<<(uint(shift)&7) - 1
+				mid = split(rng, p[4])
+				if uint32(value>>av) <= uint32(mid) {
+					s = mid + 1
+					shift = renormShift(s)
+					rng = renorm(s, shift)
 					avail -= shift
 					v = 2
 				} else {
-					value -= uint64(split+1) << av
-					s = rng - split
-					shift = bits.LeadingZeros32(s) - 24
-					rng = s<<(uint(shift)&7) - 1
+					value -= (mid + 1) << av
+					s = width(rng) - mid
+					shift = renormShift(s)
+					rng = renorm(s, shift)
 					avail -= shift
 					av = uint(avail) & 63
-					split = (rng * uint32(p[5])) >> 8
-					if uint32(value>>av) <= split {
-						s = split + 1
-						shift = bits.LeadingZeros32(s) - 24
-						rng = s<<(uint(shift)&7) - 1
+					mid = split(rng, p[5])
+					if uint32(value>>av) <= uint32(mid) {
+						s = mid + 1
+						shift = renormShift(s)
+						rng = renorm(s, shift)
 						avail -= shift
 						v = 3
 					} else {
-						value -= uint64(split+1) << av
-						s = rng - split
-						shift = bits.LeadingZeros32(s) - 24
-						rng = s<<(uint(shift)&7) - 1
+						value -= (mid + 1) << av
+						s = width(rng) - mid
+						shift = renormShift(s)
+						rng = renorm(s, shift)
 						avail -= shift
 						v = 4
 					}
@@ -851,12 +919,11 @@ func readBlockBody(probs *[17][4][16]uint8, data []byte, pos int, value uint64, 
 				// Sign bit (prob=128): rng <= 253 so shift is guaranteed to be 1.
 				// Since v <= 4 and max quantizer <= 264, |c| <= 1056 << 2200 (never wide).
 				av = uint(avail) & 63
-				split = rng >> 1
-				v8 := uint32(value >> av)
-				mask := uint32(int32(split-v8) >> 31)
-				value -= uint64((split+1)&mask) << av
+				mid = width(rng) >> 1
+				mask := uint64(int64(int32(uint32(mid)-uint32(value>>av)) >> 31))
+				value -= ((mid + 1) & mask) << av
 				avail--
-				rng = (rng + mask) | 1
+				rng = fromWidth((width(rng) + mask) | 1)
 				v = (v ^ int32(mask)) - int32(mask)
 				qv := q1
 				if n == 0 {
@@ -876,10 +943,10 @@ func readBlockBody(probs *[17][4][16]uint8, data []byte, pos int, value uint64, 
 					}
 				}
 			} else {
-				value -= uint64(split+1) << av
-				s = rng - split
-				shift = bits.LeadingZeros32(s) - 24
-				rng = s<<(uint(shift)&7) - 1
+				value -= (mid + 1) << av
+				s = width(rng) - mid
+				shift = renormShift(s)
+				rng = renorm(s, shift)
 				avail -= shift
 				v, value, avail, rng, pos = readVeryLarge(p, data, dataLen, value, avail, rng, pos)
 				if avail < 16 {
@@ -892,12 +959,11 @@ func readBlockBody(probs *[17][4][16]uint8, data []byte, pos int, value uint64, 
 					}
 				}
 				av = uint(avail) & 63
-				split = rng >> 1
-				v8 := uint32(value >> av)
-				mask := uint32(int32(split-v8) >> 31)
-				value -= uint64((split+1)&mask) << av
+				mid = width(rng) >> 1
+				mask := uint64(int64(int32(uint32(mid)-uint32(value>>av)) >> 31))
+				value -= ((mid + 1) & mask) << av
 				avail--
-				rng = (rng + mask) | 1
+				rng = fromWidth((width(rng) + mask) | 1)
 				v = (v ^ int32(mask)) - int32(mask)
 				qv := q1
 				if n == 0 {
@@ -918,16 +984,16 @@ func readBlockBody(probs *[17][4][16]uint8, data []byte, pos int, value uint64, 
 
 		// Do more coefficients follow?
 		av = uint(avail) & 63
-		split = (rng * uint32(p[0])) >> 8
-		if uint32(value>>av) <= split {
-			s = split + 1
-			shift = bits.LeadingZeros32(s) - 24
-			return n, wide, pos, value, avail - shift, s<<(uint(shift)&7) - 1, shift
+		mid = split(rng, p[0])
+		if uint32(value>>av) <= uint32(mid) {
+			s = mid + 1
+			shift = renormShift(s)
+			return n, wide, pos, value, avail - shift, renorm(s, shift), shift
 		}
-		value -= uint64(split+1) << av
-		s = rng - split
-		shift = bits.LeadingZeros32(s) - 24
-		rng = s<<(uint(shift)&7) - 1
+		value -= (mid + 1) << av
+		s = width(rng) - mid
+		shift = renormShift(s)
+		rng = renorm(s, shift)
 		avail -= shift
 	}
 }
@@ -937,7 +1003,7 @@ type largeReader struct {
 	pos   int
 	value uint64
 	avail int
-	rng   uint32
+	rng   uint64
 }
 
 func (lr *largeReader) bit(prob uint8) int32 {
@@ -951,24 +1017,24 @@ func (lr *largeReader) bit(prob uint8) int32 {
 		}
 	}
 	av := uint(lr.avail) & 63
-	split := (lr.rng * uint32(prob)) >> 8
+	mid := split(lr.rng, prob)
 	var res int32
-	var s uint32
-	if uint32(lr.value>>av) > split {
-		lr.value -= uint64(split+1) << av
-		s = lr.rng - split
+	var s uint64
+	if uint32(lr.value>>av) > uint32(mid) {
+		lr.value -= (mid + 1) << av
+		s = width(lr.rng) - mid
 		res = 1
 	} else {
-		s = split + 1
+		s = mid + 1
 	}
-	shift := bits.LeadingZeros32(s) - 24
-	lr.rng = s<<(uint(shift)&7) - 1
+	shift := renormShift(s)
+	lr.rng = renorm(s, shift)
 	lr.avail -= shift
 	return res
 }
 
 //go:noinline
-func readVeryLarge(p *[16]uint8, data []byte, dataLen int, value uint64, avail int, rng uint32, pos int) (int32, uint64, int, uint32, int) {
+func readVeryLarge(p *[16]uint8, data []byte, dataLen int, value uint64, avail int, rng uint64, pos int) (int32, uint64, int, uint64, int) {
 	lr := largeReader{data: data, pos: pos, value: value, avail: avail, rng: rng}
 	if lr.bit(p[6]) == 0 {
 		if lr.bit(p[7]) == 0 {
@@ -1014,6 +1080,11 @@ type reconstructor struct {
 	leftU  [8]byte
 	leftV  [8]byte
 	work   [workLen]byte
+	luma4  dsp.Luma4
+
+	// filter is set to filter each macroblock right away.
+	filter *dsp.BlockFilter
+	place  dsp.Placement
 }
 
 func (d *decoder) newReconstructor(top *topRow) *reconstructor {
@@ -1059,7 +1130,7 @@ func (d *reconstructor) reconstruct(mb *decodedMB, res *residual, x, y int) {
 	out := d.work[:]
 	stY := d.pic.Stride()
 	stC := stY / 2
-	oY, oC := 16*(y*stY+x), 8*(y*stC+x)
+	oY, oC := 16*((y-d.first)*stY+x), 8*((y-d.first)*stC+x)
 
 	var topY, topU, topV, leftY, leftU, leftV []byte
 	cornerY, cornerU, cornerV := byte(127), byte(127), byte(127)
@@ -1074,10 +1145,61 @@ func (d *reconstructor) reconstruct(mb *decodedMB, res *residual, x, y int) {
 		}
 	}
 
+	var above [3]byte
+	if y > 0 { // before they are replaced
+		above = [3]byte{topIn.y[16*x+15], topIn.u[8*x+7], topIn.v[8*x+7]}
+	}
+	if d.filter != nil {
+		f, p := &mb.filter, &d.place
+		if f.limit != 0 {
+			d.filter.SetLimits(f.edges())
+		}
+		p.O, p.OC = oY, oC
+		p.Left, p.Top, p.Last, p.Filter, p.FilterInner = x > 0, y > 0, x == d.mbW-1, f.limit != 0, f.inner
+		if mb.skip && !mb.is4x4 {
+			if l, ok := flatPrediction(topY, leftY, cornerY, int(mb.modes[0])); ok {
+				u, okU := flatPrediction(topU, leftU, cornerU, int(mb.modeUV))
+				v, okV := flatPrediction(topV, leftV, cornerV, int(mb.modeUV))
+				if okU && okV && d.filter.StoreFlat(l, u, v, p) {
+					fillRow(topOut.y[16*x:], l, 16)
+					fillRow(topOut.u[8*x:], u, 8)
+					fillRow(topOut.v[8*x:], v, 8)
+					fillRow(d.leftY[:], l, 16)
+					fillRow(d.leftU[:], u, 8)
+					fillRow(d.leftV[:], v, 8)
+					d.corner = above
+					return
+				}
+			}
+		}
+	}
+	stored, direct, filled := false, false, false
+	if d.filter != nil && !mb.is4x4 && repeatsRow(leftY, int(mb.modes[0])) && repeatsRow(leftU, int(mb.modeUV)) {
+		y0, y1 := predictedRow(topY, leftY, int(mb.modes[0]))
+		u, _ := predictedRow(topU, leftU, int(mb.modeUV))
+		v, _ := predictedRow(topV, leftV, int(mb.modeUV))
+		dsp.FillBlock(&d.work, y0, y1, u, v)
+		filled = true
+	}
 	if mb.is4x4 {
-		d.predictBlocks(mb, res, x, topY, leftY, cornerY)
+		wide := res.wideRows[0] | res.wideRows[1] | res.wideRows[2] | res.wideRows[3]
+		if dsp.HasLuma4() && wide == 0 {
+			stored = d.filter == nil
+			if stored {
+				d.reconstructLuma4(d.pic.Y[oY:], stY, mb, res, x, topY, leftY, cornerY)
+			} else {
+				d.reconstructLuma4(out, stride, mb, res, x, topY, leftY, cornerY)
+			}
+		} else {
+			d.predictBlocks(mb, res, x, topY, leftY, cornerY)
+		}
+	} else if d.filter == nil && (mb.skip || res.nzRows[0]|res.nzRows[1]|res.nzRows[2]|res.nzRows[3] == 0) &&
+		predictLuma(d.pic.Y[oY:], stY, topY, leftY, int(mb.modes[0]), &d.leftY, (*[16]byte)(topOut.y[16*x:])) {
+		direct = true
 	} else {
-		predictMode(out, topY, leftY, cornerY, 16, int(mb.modes[0]))
+		if !filled {
+			predictMode(out, topY, leftY, cornerY, 16, int(mb.modes[0]))
+		}
 		if !mb.skip {
 			for i := range 4 {
 				if res.nzRows[i] != 0 {
@@ -1086,8 +1208,13 @@ func (d *reconstructor) reconstruct(mb *decodedMB, res *residual, x, y int) {
 			}
 		}
 	}
-	predictMode(out[offU:], topU, leftU, cornerU, 8, int(mb.modeUV))
-	predictMode(out[offV:], topV, leftV, cornerV, 8, int(mb.modeUV))
+	directC := d.filter == nil && (mb.skip || res.nzRows[4]|res.nzRows[5] == 0) &&
+		predictChroma(d.pic.U[oC:], stC, topU, leftU, int(mb.modeUV), &d.leftU, (*[8]byte)(topOut.u[8*x:])) &&
+		predictChroma(d.pic.V[oC:], stC, topV, leftV, int(mb.modeUV), &d.leftV, (*[8]byte)(topOut.v[8*x:]))
+	if !directC && !filled {
+		predictMode(out[offU:], topU, leftU, cornerU, 8, int(mb.modeUV))
+		predictMode(out[offV:], topV, leftV, cornerV, 8, int(mb.modeUV))
+	}
 	if !mb.skip {
 		for i := range 2 {
 			if res.nzRows[4+i] != 0 {
@@ -1096,36 +1223,89 @@ func (d *reconstructor) reconstruct(mb *decodedMB, res *residual, x, y int) {
 		}
 	}
 
-	if y > 0 {
-		d.corner = [3]byte{topIn.y[16*x+15], topIn.u[8*x+7], topIn.v[8*x+7]}
+	d.corner = above
+	if d.filter != nil {
+		*(*[16]byte)(topOut.y[16*x:]) = [16]byte(out[15*stride:])
+		*(*[8]byte)(topOut.u[8*x:]) = [8]byte(out[7*stride+offU:])
+		*(*[8]byte)(topOut.v[8*x:]) = [8]byte(out[7*stride+offV:])
+		d.filter.Store(&d.work, &d.place)
+		d.leftY = d.filter.Right
+		d.leftU, d.leftV = [8]byte(d.filter.RightChroma[:8]), [8]byte(d.filter.RightChroma[8:])
+		return
 	}
-	storeLuma(d.pic.Y[oY:], stY, &d.work, &d.leftY)
+	if stored {
+		d.leftY = d.luma4.Right
+		*(*[16]byte)(topOut.y[16*x:]) = d.luma4.Bottom
+	} else if !direct {
+		storeLuma(d.pic.Y[oY:], stY, &d.work, &d.leftY)
+		copy(topOut.y[16*x:][:16], out[15*stride:])
+	}
+	if directC {
+		return
+	}
 	storeChroma(d.pic.U[oC:], stC, out[offU:], &d.leftU)
 	storeChroma(d.pic.V[oC:], stC, out[offV:], &d.leftV)
-	copy(topOut.y[16*x:][:16], out[15*stride:])
 	copy(topOut.u[8*x:][:8], out[7*stride+offU:])
 	copy(topOut.v[8*x:][:8], out[7*stride+offV:])
 }
 
-// storeLuma copies a macroblock to the picture and its last column to right.
-func storeLuma(dst []byte, dstStride int, work *[workLen]byte, right *[16]byte) {
-	for y := range 16 {
-		row := (*[16]byte)(work[y*stride:])
-		o := y * dstStride
-		*(*[16]byte)(dst[o : o+16 : o+16]) = *row
-		right[y] = row[15]
+var row127, row129 = [16]byte(bytes.Repeat([]byte{127}, 16)), [16]byte(bytes.Repeat([]byte{129}, 16))
+
+// reconstructLuma4 does the same as predictBlocks with a single kernel, and
+// stores the result.
+func (d *reconstructor) reconstructLuma4(dst []byte, dstStride int, mb *decodedMB, res *residual, x int, topY, leftY []byte, corner byte) {
+	m := &d.luma4
+	m.Modes, m.Coeffs = &mb.modes, (*[4][4]block)(res.coeffs[:4])
+	m.NonZero, m.AC = [4]uint8(res.nzRows[:4]), [4]uint8(res.acRows[:4])
+	m.Corner = corner
+	m.Left = row129
+	if leftY != nil {
+		m.Left = [16]byte(leftY)
 	}
+	if topY == nil {
+		m.Top, m.TopRight = row127, [4]byte(row127[:4])
+	} else {
+		m.Top = [16]byte(topY)
+		if x+1 < d.mbW {
+			m.TopRight = [4]byte(d.topIn.y[16*(x+1):])
+		} else {
+			v := topY[15]
+			m.TopRight = [4]byte{v, v, v, v}
+		}
+	}
+	dsp.ReconstructLuma4(dst, dstStride, m)
+}
+
+// storeLuma copies a macroblock to the picture and its last column to right.
+// It collects the column in registers, as reading single bytes together soon
+// after storing them takes long.
+func storeLuma(dst []byte, dstStride int, work *[workLen]byte, right *[16]byte) {
+	var last [2]uint64
+	for h := range last {
+		v, src := uint64(0), (*[7*stride + 16]byte)(work[8*h*stride:])
+		for y := range 8 {
+			row := (*[16]byte)(src[y*stride:])
+			o := (8*h + y) * dstStride
+			*(*[16]byte)(dst[o : o+16 : o+16]) = *row
+			v = v<<8 | uint64(row[15])
+		}
+		last[h] = v
+	}
+	binary.BigEndian.PutUint64(right[:8], last[0])
+	binary.BigEndian.PutUint64(right[8:], last[1])
 }
 
 // storeChroma is storeLuma for a chroma plane.
 func storeChroma(dst []byte, dstStride int, work []byte, right *[8]byte) {
 	src := (*[7*stride + 8]byte)(work)
+	last := uint64(0)
 	for y := range 8 {
-		row := (*[8]byte)(src[y*stride:])
+		w := binary.LittleEndian.Uint64(src[y*stride:])
 		o := y * dstStride
-		*(*[8]byte)(dst[o : o+8 : o+8]) = *row
-		right[y] = row[7]
+		binary.LittleEndian.PutUint64(dst[o:o+8:o+8], w)
+		last = last<<8 | w>>56
 	}
+	binary.BigEndian.PutUint64(right[:], last)
 }
 
 // predictBlocks reconstructs luma with a mode for each 4x4 block.

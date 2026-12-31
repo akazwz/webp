@@ -414,14 +414,15 @@ func TestLoopFiltersMatch(t *testing.T) {
 		if !bytes.Equal(p, q) {
 			t.Fatalf("columns differ for %+v", e)
 		}
-		e.Outer = false
-		for i := 0; i < 12; i += 4 {
-			filterScalar(p[i:], 1, stride, e)
-			filterScalar(p[i+8*stride:], 1, stride, e)
-		}
-		filterInnerColumnsSIMD(q, stride, e)
+		// A whole block, below rows that the edge above it changes.
+		p = append(bytes.Clone(p[:4*stride]), p...)
+		q = bytes.Clone(p)
+		outer, inner, top := e, e, n%3 != 0
+		outer.Outer, outer.Limit, inner.Outer = true, e.Limit+4, false
+		filterLumaScalar(p, 4*stride+4, stride, top, outer, inner)
+		filterLumaSIMD(q, 4*stride+4, stride, top, outer, inner)
 		if !bytes.Equal(p, q) {
-			t.Fatalf("inner columns differ for %+v", e)
+			t.Fatalf("luma block differs for %+v", e)
 		}
 	}
 }
@@ -603,5 +604,127 @@ func TestCrossColorAndSubScaledMatch(t *testing.T) {
 				t.Fatalf("SubScaledTile differs at %d: %08x vs %08x (g2r=%d g2b=%d r2b=%d)", i, pixA[i], pixB[i], g2r, g2b, r2b)
 			}
 		}
+	}
+}
+
+// TestBlockFilter compares whole planes with those that the scalar code filters
+// edge by edge, after storing a row of macroblocks.
+func TestBlockFilter(t *testing.T) {
+	if !HasBlockFilter() {
+		t.Skip("not available")
+	}
+	rng := rand.New(rand.NewPCG(9, 9))
+	var f BlockFilter
+	stored, refused := 0, 0
+	for n := range 6000 {
+		w, h := 1+rng.IntN(4), 1+rng.IntN(3)
+		stride, strideC := 16*w, 8*w
+		sizes := [3]int{256 * w * h, 64 * w * h, 64 * w * h}
+		var got, want [3][]byte
+		for i, size := range sizes {
+			got[i], want[i] = make([]byte, size), make([]byte, size)
+		}
+		for y := range h {
+			srcs := make([][16 * Stride]byte, w)
+			places := make([]Placement, w)
+			edges := make([]Edge, w)
+			flat := make([]bool, w)
+			for x := range w {
+				base, spread := rng.IntN(256), 1<<rng.IntN(9)
+				for i := range srcs[x] {
+					if i%64 == 0 && rng.IntN(4) == 0 {
+						base = rng.IntN(256)
+					}
+					srcs[x][i] = uint8(min(max(base+rng.IntN(spread)-spread/2, 0), 255))
+				}
+				if flat[x] = n%2 == 0 && rng.IntN(4) > 0; flat[x] {
+					// Mostly the same colors, so that there is nothing to filter.
+					values := [3]byte{byte(n), byte(n >> 3), byte(n >> 6)}
+					if rng.IntN(8) == 0 {
+						values[rng.IntN(3)] += byte(rng.IntN(5) - 2)
+					}
+					for i := range srcs[x] {
+						srcs[x][i] = values[max(i%Stride/8-1, 0)]
+					}
+				}
+				edges[x] = Edge{Limit: uint8(rng.IntN(190)), Interior: uint8(rng.IntN(64)), Variance: uint8(rng.IntN(3))}
+				places[x] = Placement{Y: got[0], U: got[1], V: got[2],
+					O: 16 * (y*stride + x), OC: 8 * (y*strideC + x), Stride: stride, StrideC: strideC,
+					Left: x > 0, Top: y > 0, Last: x == w-1, Filter: rng.IntN(8) > 0, FilterInner: rng.IntN(3) > 0}
+
+				src, p := srcs[x][:], &places[x]
+				for i := range 16 {
+					copy(want[0][p.O+i*stride:][:16], src[i*Stride:])
+				}
+				for i := range 8 {
+					copy(want[1][p.OC+i*strideC:][:8], src[i*Stride+16:])
+					copy(want[2][p.OC+i*strideC:][:8], src[i*Stride+24:])
+				}
+			}
+			for x := range w {
+				p, inner := &places[x], edges[x]
+				outer := inner
+				outer.Limit, outer.Outer = inner.Limit+4, true
+				before := srcs[x]
+				f.SetLimits(outer, inner)
+				if !flat[x] {
+					f.Store(&srcs[x], p)
+				} else if f.StoreFlat(before[0], before[16], before[24], p) {
+					stored++
+				} else {
+					f.Store(&srcs[x], p)
+					refused++
+				}
+				if srcs[x] != before {
+					t.Fatal("the source changed")
+				}
+				for i := range 16 {
+					if f.Right[i] != before[i*Stride+15] || f.RightChroma[i] != before[i%8*Stride+23+i/8*8] {
+						t.Fatalf("test %d: bad columns on the right", n)
+					}
+				}
+				if !p.Filter {
+					continue
+				}
+				for i, plane := range want {
+					o, size, stride := p.O, 16, stride
+					if i > 0 {
+						o, size, stride = p.OC, 8, strideC
+					}
+					columns := func(o int, e Edge) {
+						for i := 0; i < size; i += 8 {
+							filterScalar(plane[o-4+i*stride:], 1, stride, e)
+						}
+					}
+					rows := func(o int, e Edge) {
+						for i := 0; i < size; i += 8 {
+							filterScalar(plane[o-4*stride+i:], stride, 1, e)
+						}
+					}
+					if p.Left {
+						columns(o, outer)
+					}
+					for i := 4; p.FilterInner && i < size; i += 4 {
+						columns(o+i, inner)
+					}
+					if p.Top {
+						rows(o, outer)
+					}
+					for i := 4; p.FilterInner && i < size; i += 4 {
+						rows(o+i*stride, inner)
+					}
+				}
+			}
+			for i := range got {
+				for j := range got[i] {
+					if got[i][j] != want[i][j] {
+						t.Fatalf("test %d, row %d of %dx%d: plane %d, sample %d is %d, want %d", n, y, w, h, i, j, got[i][j], want[i][j])
+					}
+				}
+			}
+		}
+	}
+	if stored < 1000 || refused < 1000 {
+		t.Errorf("%d flat macroblocks were stored, and %d refused", stored, refused)
 	}
 }

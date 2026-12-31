@@ -35,6 +35,13 @@ func newLoopFilter(level, sharpness int) loopFilter {
 	return f
 }
 
+// edges returns the limits for edges between macroblocks and for those inside.
+func (f *loopFilter) edges() (outer, inner dsp.Edge) {
+	outer = dsp.Edge{Limit: uint8(f.limit + 4), Interior: uint8(f.interior), Variance: uint8(f.variance), Outer: true}
+	inner = dsp.Edge{Limit: uint8(f.limit), Interior: uint8(f.interior), Variance: uint8(f.variance)}
+	return
+}
+
 // filterRow filters a row of macroblocks.
 func (d *decoder) filterRow(mbs []decodedMB, y int) {
 	p := d.pic
@@ -45,7 +52,7 @@ func (d *decoder) filterRow(mbs []decodedMB, y int) {
 		if f.limit == 0 {
 			continue
 		}
-		oY, oC := 16*(y*stY+x), 8*(y*stC+x)
+		oY, oC := 16*((y-d.first)*stY+x), 8*((y-d.first)*stC+x)
 		if d.simpleFilter {
 			if x > 0 {
 				f.simple(p.Y, oY, 1, stY, f.limit+4)
@@ -65,25 +72,22 @@ func (d *decoder) filterRow(mbs []decodedMB, y int) {
 			}
 			continue
 		}
-		outer := dsp.Edge{Limit: uint8(f.limit + 4), Interior: uint8(f.interior), Variance: uint8(f.variance), Outer: true}
-		inner := dsp.Edge{Limit: uint8(f.limit), Interior: uint8(f.interior), Variance: uint8(f.variance)}
+		outer, inner := f.edges()
 		// Chroma planes are filtered together, as are the halves of vertical luma edges.
 		if x > 0 {
 			dsp.FilterColumns(p.Y[oY-4:], p.Y[oY-4+8*stY:], stY, outer)
 			dsp.FilterColumns(p.U[oC-4:], p.V[oC-4:], stC, outer)
 		}
 		if f.inner {
-			dsp.FilterInnerColumns(p.Y[oY:], stY, inner)
+			dsp.FilterLuma(p.Y, oY, stY, y > 0, outer, inner)
 			dsp.FilterColumns(p.U[oC:], p.V[oC:], stC, inner)
+		} else if y > 0 {
+			dsp.FilterRow(p.Y[oY-4*stY:], stY, outer)
 		}
 		if y > 0 {
-			dsp.FilterRow(p.Y[oY-4*stY:], stY, outer)
 			dsp.FilterRows(p.U[oC-4*stC:], p.V[oC-4*stC:], stC, outer)
 		}
 		if f.inner {
-			for i := 0; i < 12; i += 4 {
-				dsp.FilterRow(p.Y[oY+i*stY:], stY, inner)
-			}
 			dsp.FilterRows(p.U[oC:], p.V[oC:], stC, inner)
 		}
 	}

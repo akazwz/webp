@@ -269,8 +269,55 @@ func loadRGBASIMD(dst []uint32, src []byte) (int, bool) {
 	return i, opaque
 }
 
-// mulHighU returns the high halves of the unsigned products.
-func mulHighU(a, k archsimd.Uint16x8) archsimd.Uint16x8 {
-	p := a.Enlarge().ExtendToUint32().Mul(k.Enlarge().ExtendToUint32())
-	return high16(p.Lo(), p.Hi())
+var sides = [16]uint8{0, 1, 2, 3, 5, 6, 7, 8, 255, 255, 255, 255, 255, 255, 255, 255}
+
+// sumSides returns, in the first element, the sum of the samples on the left of
+// a 4x4 block, which are elements 0 to 3, and above it, which are 5 to 8.
+func sumSides(b archsimd.Uint8x16) archsimd.Uint16x8 {
+	var zero archsimd.Uint8x16
+	return lookup(b, archsimd.LoadUint8x16Array(&sides)).SumOf8AbsDiff(zero).ReshapeToUint16s()
+}
+
+// expandSIMD converts whole vectors and returns the number of samples done. The
+// scale and the rounding have 16 bits. Adding up what their bytes contribute
+// separately stays within 16 bits as well.
+func expandSIMD(p []byte, k *expandConsts) int {
+	black, offset := archsimd.BroadcastUint8x32(k.black), archsimd.BroadcastUint8x32(uint8(k.offset))
+	high := archsimd.BroadcastUint16x16(k.scale >> 8)
+	low := archsimd.BroadcastUint16x16(k.scale & 255)
+	roundHigh := archsimd.BroadcastUint16x16(k.round >> 8)
+	roundLow := archsimd.BroadcastUint16x16(k.round & 255)
+	even := archsimd.BroadcastUint16x16(255)
+	n := 0
+	for ; len(p) >= 32; p = p[32:] {
+		q := (*[32]byte)(p)
+		v := archsimd.LoadUint8x32Array(q).SubSaturated(black)
+		v0, v1 := v.ReshapeToUint16s().And(even), v.ReshapeToUint16s().ShiftAllRight(8)
+		w0 := v0.Mul(high).Add(v0.Mul(low).Add(roundLow).ShiftAllRight(8)).Add(roundHigh).ShiftAllRight(8)
+		w1 := v1.Mul(high).Add(v1.Mul(low).Add(roundLow).ShiftAllRight(8)).Add(roundHigh).AndNot(even)
+		// The difference to add, w-offset, is either positive or negative.
+		w := w0.Or(w1).ReshapeToUint8s()
+		v.AddSaturated(w.SubSaturated(offset)).SubSaturated(offset.SubSaturated(w)).StoreArray(q)
+		n += 32
+	}
+	return n
+}
+
+// outerSteps returns (27*v+63)>>7, (18*v+63)>>7 and (9*v+63)>>7.
+func outerSteps(v i8x16) (a1, a2, a3 i8x16) {
+	lo, hi := v.ExtendToInt16(), v.HiToLo().ExtendToInt16()
+	lo9, hi9 := lo.ShiftAllLeft(3).Add(lo), hi.ShiftAllLeft(3).Add(hi)
+	round := archsimd.BroadcastInt16x8(63)
+	lo, hi = lo9.Add(round), hi9.Add(round)
+	a3 = narrow8(lo.ShiftAllRight(7), hi.ShiftAllRight(7))
+	lo, hi = lo.Add(lo9), hi.Add(hi9)
+	a2 = narrow8(lo.ShiftAllRight(7), hi.ShiftAllRight(7))
+	lo, hi = lo.Add(lo9), hi.Add(hi9)
+	a1 = narrow8(lo.ShiftAllRight(7), hi.ShiftAllRight(7))
+	return
+}
+
+// narrow8 joins values that fit in eight bits.
+func narrow8(lo, hi i16x8) i8x16 {
+	return lo.TruncToInt8().ToBits().ReshapeToUint64s().InterleaveLo(hi.TruncToInt8().ToBits().ReshapeToUint64s()).ReshapeToUint8s().BitsToInt8()
 }

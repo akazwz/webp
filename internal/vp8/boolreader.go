@@ -3,6 +3,7 @@ package vp8
 import (
 	"encoding/binary"
 	"math/bits"
+	"runtime"
 )
 
 // A boolReader decodes what a boolWriter wrote. Beyond the data it reads
@@ -13,12 +14,12 @@ type boolReader struct {
 	pos   int
 	value uint64 // right-aligned valid bits; current window is value >> n
 	n     int    // valid bits in value below the leading eight; may be negative
-	rng   uint32 // width of the interval minus one, 127 to 254
+	rng   uint64 // width of the interval minus one, 127 to 254, as fromWidth returns it
 	last  int    // bits that the latest symbol took
 }
 
 func newBoolReader(data []byte) boolReader {
-	return boolReader{data: data, rng: 254, n: -8}
+	return boolReader{data: data, rng: fromWidth(254), n: -8}
 }
 
 func (r *boolReader) fill() {
@@ -42,21 +43,76 @@ func (r *boolReader) get(prob uint8) bool {
 		r.fill()
 	}
 	av := uint(r.n) & 63
-	split := (r.rng * uint32(prob)) >> 8
-	bit := uint32(r.value>>av) > split
-	var s uint32
+	mid := split(r.rng, prob)
+	bit := uint32(r.value>>av) > uint32(mid)
+	var s uint64
 	if bit {
-		r.value -= uint64(split+1) << av
-		s = r.rng - split
+		r.value -= (mid + 1) << av
+		s = width(r.rng) - mid
 	} else {
-		s = split + 1
+		s = mid + 1
 	}
-	shift := bits.LeadingZeros32(s) - 24
-	r.rng = s<<(uint(shift)&7) - 1
+	shift := renormShift(s)
+	r.rng = renorm(s, shift)
 	r.n -= shift
 	r.last = shift
 	return bit
 }
+
+// The following functions are the arithmetic of get, for those that keep the
+// state in registers. What limits their speed is how long it takes from one
+// width to the next. On arm64 it takes the fewest cycles to have the width in the
+// upper bits. On amd64, counting zeros and shifting takes longer than looking up
+// the result.
+const widthOnTop = runtime.GOARCH == "arm64"
+
+func fromWidth(w uint64) uint64 {
+	if widthOnTop {
+		return w << 56
+	}
+	return w
+}
+
+func width(rng uint64) uint64 {
+	if widthOnTop {
+		return rng >> 56
+	}
+	return rng
+}
+
+// split returns where to split the interval: the largest value for a zero.
+func split(rng uint64, prob uint8) uint64 {
+	if widthOnTop {
+		hi, _ := bits.Mul64(rng, uint64(prob))
+		return hi
+	}
+	return rng * uint64(prob) >> 8
+}
+
+// renormShift returns how many bits it takes to restore the width s, which is
+// from 1 to 255, to at least 128.
+func renormShift(s uint64) int {
+	if widthOnTop {
+		return bits.LeadingZeros64(s) - 56
+	}
+	return int(renormTable[uint8(s)].shift)
+}
+
+// renorm returns the width after that, minus one.
+func renorm(s uint64, shift int) uint64 {
+	if widthOnTop {
+		return s<<(uint(shift+56)&63) - 1<<56
+	}
+	return uint64(renormTable[uint8(s)].width)
+}
+
+var renormTable = func() (t [256]struct{ shift, width uint8 }) {
+	for s := 1; s < 256; s++ {
+		shift := bits.LeadingZeros8(uint8(s))
+		t[s].shift, t[s].width = uint8(shift), uint8(s<<shift-1)
+	}
+	return
+}()
 
 func (r *boolReader) flag() bool { return r.get(128) }
 

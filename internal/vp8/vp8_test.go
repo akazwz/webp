@@ -90,7 +90,7 @@ func TestReconstruction(t *testing.T) {
 		if !ok {
 			t.Fatal("first partition too large")
 		}
-		got, err := Decode(data, nil)
+		got, err := Decode(data, NewPicture, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -123,7 +123,7 @@ func TestPartitionLimit(t *testing.T) {
 			if first > e.maxPartition {
 				t.Errorf("limit %d, effort %d: partition has %d bytes", limit, effort, first)
 			}
-			if _, err := Decode(data, nil); err != nil {
+			if _, err := Decode(data, NewPicture, nil); err != nil {
 				t.Errorf("limit %d, effort %d: %v", limit, effort, err)
 			}
 			t.Logf("limit %d, effort %d: modes %d, partition %d", limit, effort, e.numModes, first)
@@ -150,13 +150,13 @@ func TestMultiPartitionDecode(t *testing.T) {
 			t.Fatalf("%dx%d encode: %v", tc.w, tc.h, err)
 		}
 		runtime.GOMAXPROCS(1)
-		single, err := Decode(data, nil)
+		single, err := Decode(data, NewPicture, nil)
 		if err != nil {
 			t.Fatalf("%dx%d single decode: %v", tc.w, tc.h, err)
 		}
 		runtime.GOMAXPROCS(8)
 		var gotY, gotU, gotV []byte
-		parallel, err := Decode(data, func(y, u, v []byte) {
+		parallel, err := Decode(data, NewPicture, func(y, u, v []byte) {
 			gotY = append(gotY, y...)
 			gotU = append(gotU, u...)
 			gotV = append(gotV, v...)
@@ -184,9 +184,9 @@ func TestMultiPartitionDecode(t *testing.T) {
 				continue
 			}
 			runtime.GOMAXPROCS(1)
-			p1, err1 := Decode(data[:cut], nil)
+			p1, err1 := Decode(data[:cut], NewPicture, nil)
 			runtime.GOMAXPROCS(8)
-			p8, err8 := Decode(data[:cut], nil)
+			p8, err8 := Decode(data[:cut], NewPicture, nil)
 			if (err1 == nil) != (err8 == nil) {
 				t.Fatalf("8-part truncated to %d/%d: single err=%v, parallel err=%v", cut, len(data), err1, err8)
 			}
@@ -204,9 +204,9 @@ func TestMultiPartitionDecode(t *testing.T) {
 			pos := 10 + r.IntN(len(mut)-10)
 			mut[pos] ^= byte(1 + r.IntN(255))
 			runtime.GOMAXPROCS(1)
-			p1, err1 := Decode(mut, nil)
+			p1, err1 := Decode(mut, NewPicture, nil)
 			runtime.GOMAXPROCS(8)
-			p8, err8 := Decode(mut, nil)
+			p8, err8 := Decode(mut, NewPicture, nil)
 			if (err1 == nil) != (err8 == nil) {
 				t.Fatalf("corrupt at %d: single err=%v, parallel err=%v", pos, err1, err8)
 			}

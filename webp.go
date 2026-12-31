@@ -368,7 +368,7 @@ func Decode(r io.Reader) (image.Image, error) {
 	if f.animated || d.lossless {
 		return f.decodeFirst()
 	}
-	pic, alpha, err := d.decodeLossy(expand)
+	pic, alpha, err := d.decodeLossy(vp8.NewPicture, expand)
 	if err != nil {
 		return nil, err
 	}
@@ -465,12 +465,12 @@ func (f *frame) decodeLossless() (*image.NRGBA, error) {
 	return m, nil
 }
 
-// decodeLossy passes finish on to vp8.Decode.
-func (f *frame) decodeLossy(finish func(y, u, v []byte)) (pic *vp8.Picture, alpha []byte, err error) {
+// decodeLossy passes the functions on to vp8.Decode.
+func (f *frame) decodeLossy(newPicture func(w, h int) *vp8.Picture, finish func(y, u, v []byte)) (pic *vp8.Picture, alpha []byte, err error) {
 	var alphaErr error
 	par.Do(par.Workers(2), 2, func(i int) {
 		if i == 0 {
-			pic, err = vp8.Decode(f.data, finish)
+			pic, err = vp8.Decode(f.data, newPicture, finish)
 		} else if f.alpha != nil {
 			alpha, alphaErr = decodeAlpha(f.alpha, f.width, f.height)
 		}
@@ -478,7 +478,11 @@ func (f *frame) decodeLossy(finish func(y, u, v []byte)) (pic *vp8.Picture, alph
 	if err != nil {
 		return nil, nil, FormatError(err.Error())
 	}
-	return pic, alpha, alphaErr
+	if alphaErr != nil {
+		pic.Release()
+		return nil, nil, alphaErr
+	}
+	return pic, alpha, nil
 }
 
 // expand converts samples to the full range that the image package uses.

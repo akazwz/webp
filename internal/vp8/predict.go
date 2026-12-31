@@ -181,18 +181,153 @@ func predictMode(dst, top, left []byte, corner byte, size, mode int) {
 			fillRow(dst[y*stride:], l, size)
 		}
 	default:
-		sum, n := 0, 0
-		for i := 0; i+8 <= len(top); i += 8 {
-			sum += sum8(top[i:])
-		}
-		for i := 0; i+8 <= len(left); i += 8 {
-			sum += sum8(left[i:])
-		}
-		if n = len(top) + len(left); n == 0 {
-			fill(dst, 128, size)
-			return
-		}
-		shift := bits.TrailingZeros(uint(n)) // n is a power of two
-		fill(dst, byte((sum+n/2)>>(shift&63)), size)
+		fill(dst, predictDC(top, left), size)
 	}
+}
+
+// predictDC returns the average of the samples around a block.
+func predictDC(top, left []byte) byte {
+	n := len(top) + len(left)
+	if n == 0 {
+		return 128
+	}
+	sum := 0
+	for i := 0; i+8 <= len(top); i += 8 {
+		sum += sum8(top[i:])
+	}
+	for i := 0; i+8 <= len(left); i += 8 {
+		sum += sum8(left[i:])
+	}
+	shift := bits.TrailingZeros(uint(n)) // n is a power of two
+	return byte((sum + n/2) >> (shift & 63))
+}
+
+// repeatsRow reports whether predictMode sets all rows to the one that
+// predictedRow returns. The borders are nil outside the picture.
+func repeatsRow(left []byte, mode int) bool {
+	return mode == modeDC || mode == modeV || left == nil
+}
+
+// predictedRow returns the first eight and the last eight samples of each row.
+func predictedRow(top, left []byte, mode int) (lo, hi uint64) {
+	v := byte(127)
+	switch {
+	case mode == modeDC:
+		v = predictDC(top, left)
+	case mode == modeH:
+		v = 129
+	case top != nil:
+		lo = binary.LittleEndian.Uint64(top)
+		return lo, binary.LittleEndian.Uint64(top[len(top)-8:])
+	case mode == modeTM:
+		v = 129
+	}
+	lo = uint64(v) * 0x0101010101010101
+	return lo, lo
+}
+
+// flatPrediction returns the value of all samples around a block, if they have the
+// same one and predictMode would repeat it.
+func flatPrediction(top, left []byte, corner byte, mode int) (v byte, ok bool) {
+	switch {
+	case top != nil && left != nil:
+		v = top[0]
+		ok = left[0] == v && (mode != modeTM || corner == v) && uniform(top) && uniform(left)
+	case top != nil:
+		v = top[0]
+		ok = mode != modeH && uniform(top)
+	case left != nil:
+		v = left[0]
+		ok = mode != modeV && uniform(left)
+	}
+	return v, ok
+}
+
+// uniform reports whether 8 or 16 samples are the same.
+func uniform(p []byte) bool {
+	w := binary.LittleEndian.Uint64(p)
+	return w == w&255*0x0101010101010101 && (len(p) == 8 || w == binary.LittleEndian.Uint64(p[8:]))
+}
+
+// predictLuma is predictMode for a macroblock of luma in the picture that has no
+// residual. It sets right, which must hold the samples of left if there are any,
+// and bottom to the samples at these sides, and returns false for modes that it
+// does not handle.
+func predictLuma(dst []byte, dstStride int, top, left []byte, mode int, right, bottom *[16]byte) bool {
+	const ones = 0x0101010101010101
+	var lo, hi uint64
+	switch {
+	case mode == modeTM && top != nil && left != nil:
+		return false
+	case top != nil && (mode == modeV || mode == modeTM):
+		lo, hi = binary.LittleEndian.Uint64(top), binary.LittleEndian.Uint64(top[8:])
+	case left != nil && (mode == modeH || mode == modeTM):
+		w := uint64(0)
+		for y, v := range (*[16]byte)(left) {
+			w = uint64(v) * ones
+			o := y * dstStride
+			d := dst[o : o+16 : o+16]
+			binary.LittleEndian.PutUint64(d, w)
+			binary.LittleEndian.PutUint64(d[8:], w)
+		}
+		binary.LittleEndian.PutUint64(bottom[:], w)
+		binary.LittleEndian.PutUint64(bottom[8:], w)
+		return true // right is left already
+	default:
+		v := byte(127)
+		if mode == modeDC {
+			v = predictDC(top, left)
+		} else if mode != modeV {
+			v = 129
+		}
+		lo = uint64(v) * ones
+		hi = lo
+	}
+	for y := range 16 {
+		o := y * dstStride
+		d := dst[o : o+16 : o+16]
+		binary.LittleEndian.PutUint64(d, lo)
+		binary.LittleEndian.PutUint64(d[8:], hi)
+	}
+	binary.LittleEndian.PutUint64(bottom[:], lo)
+	binary.LittleEndian.PutUint64(bottom[8:], hi)
+	last := hi >> 56 * ones
+	binary.LittleEndian.PutUint64(right[:], last)
+	binary.LittleEndian.PutUint64(right[8:], last)
+	return true
+}
+
+// predictChroma is predictLuma for a plane of chroma.
+func predictChroma(dst []byte, dstStride int, top, left []byte, mode int, right, bottom *[8]byte) bool {
+	const ones = 0x0101010101010101
+	var row uint64
+	switch {
+	case mode == modeTM && top != nil && left != nil:
+		return false
+	case top != nil && (mode == modeV || mode == modeTM):
+		row = binary.LittleEndian.Uint64(top)
+	case left != nil && (mode == modeH || mode == modeTM):
+		for y, v := range (*[8]byte)(left) {
+			row = uint64(v) * ones
+			o := y * dstStride
+			binary.LittleEndian.PutUint64(dst[o:o+8:o+8], row)
+		}
+		binary.LittleEndian.PutUint64(bottom[:], row)
+		return true // right is left already
+	default:
+		v := byte(127)
+		if mode == modeDC {
+			v = predictDC(top, left)
+		} else if mode != modeV {
+			v = 129
+		}
+		row = uint64(v) * ones
+	}
+	for y := range 8 {
+		o := y * dstStride
+		binary.LittleEndian.PutUint64(dst[o:o+8:o+8], row)
+	}
+	binary.LittleEndian.PutUint64(bottom[:], row)
+	binary.LittleEndian.PutUint64(right[:], row>>56*ones)
+	return true
 }

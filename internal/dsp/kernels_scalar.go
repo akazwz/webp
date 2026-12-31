@@ -21,20 +21,21 @@ func sse16SIMD(a, b []byte, rows int) int                       { panic("dsp: no
 func sse4SIMD(a, b []byte, out *[4]int32)                       { panic("dsp: no SIMD") }
 func sse2SIMD(a, b []byte, out *[2]int32)                       { panic("dsp: no SIMD") }
 
-func filterRowSIMD(p []byte, stride int, e Edge)          { panic("dsp: no SIMD") }
-func filterRowsSIMD(a, b []byte, stride int, e Edge)      { panic("dsp: no SIMD") }
-func filterColumnsSIMD(a, b []byte, stride int, e Edge)   { panic("dsp: no SIMD") }
-func fill16SIMD(d *[15*Stride + 16]byte, v byte)          { panic("dsp: no SIMD") }
-func filterInnerColumnsSIMD(p []byte, stride int, e Edge) { panic("dsp: no SIMD") }
-func bins4SIMD(c *[4]Block)                               { panic("dsp: no SIMD") }
-func inverseDCTSIMD(p []byte, in *Block)                  { panic("dsp: no SIMD") }
-func inverseDCTFastSIMD(p []byte, in *Block)              { panic("dsp: no SIMD") }
-func addDCSIMD(p []byte, v int)                           { panic("dsp: no SIMD") }
-func predict4SIMD(dst []byte, border *[16]byte, mode int) { panic("dsp: no SIMD") }
-func predictTMSIMD(dst, top, left []byte, corner byte)    { panic("dsp: no SIMD") }
-func predictAll4SIMD(dst []byte, border *[16]byte)        { panic("dsp: no SIMD") }
-func predictBasic4SIMD(dst []byte, border *[16]byte)      { panic("dsp: no SIMD") }
-func predictDiag4SIMD(dst []byte, border *[16]byte)       { panic("dsp: no SIMD") }
+func filterRowSIMD(p []byte, stride int, e Edge)                          { panic("dsp: no SIMD") }
+func filterRowsSIMD(a, b []byte, stride int, e Edge)                      { panic("dsp: no SIMD") }
+func filterColumnsSIMD(a, b []byte, stride int, e Edge)                   { panic("dsp: no SIMD") }
+func fill16SIMD(d *[15*Stride + 16]byte, v byte)                          { panic("dsp: no SIMD") }
+func filterLumaSIMD(p []byte, o, stride int, top bool, outer, inner Edge) { panic("dsp: no SIMD") }
+func bins4SIMD(c *[4]Block)                                               { panic("dsp: no SIMD") }
+func inverseDCTSIMD(p []byte, in *Block)                                  { panic("dsp: no SIMD") }
+func inverseDCTFastSIMD(p []byte, in *Block)                              { panic("dsp: no SIMD") }
+func addDCSIMD(p []byte, v int)                                           { panic("dsp: no SIMD") }
+func predict4SIMD(dst []byte, border *[16]byte, mode int)                 { panic("dsp: no SIMD") }
+func reconstructLuma4SIMD(dst []byte, stride int, m *Luma4)               { panic("dsp: no SIMD") }
+func predictTMSIMD(dst, top, left []byte, corner byte)                    { panic("dsp: no SIMD") }
+func predictAll4SIMD(dst []byte, border *[16]byte)                        { panic("dsp: no SIMD") }
+func predictBasic4SIMD(dst []byte, border *[16]byte)                      { panic("dsp: no SIMD") }
+func predictDiag4SIMD(dst []byte, border *[16]byte)                       { panic("dsp: no SIMD") }
 func nonZeroMask256SIMD(counts *[256]uint32, mask *[4]uint64) {
 	panic("dsp: no SIMD")
 }

@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"sync"
 	"time"
+
+	"github.com/akazwz/webp/internal/vp8"
 )
 
 // An Animation is a sequence of images.
@@ -73,11 +75,41 @@ func (f *frame) decode() (*image.NRGBA, error) {
 	if f.lossless {
 		return f.decodeLossless()
 	}
-	pic, alpha, err := f.decodeLossy(nil)
+	if runtime.GOMAXPROCS(0) == 1 || len(f.alpha) < 1<<12 && !vp8.Parallel(f.data, f.width, f.height) {
+		return f.decodeRows()
+	}
+	pic, alpha, err := f.decodeLossy(vp8.AcquirePicture, nil)
 	if err != nil {
 		return nil, err
 	}
+	defer pic.Release()
 	return toNRGBA(pic, alpha), nil
+}
+
+// decodeRows is decode for lossy frames, with a single goroutine. It converts rows
+// while they are in the cache, and needs no memory for a whole picture.
+func (f *frame) decodeRows() (*image.NRGBA, error) {
+	var alpha []byte
+	var alphaErr error
+	if f.alpha != nil {
+		alpha, alphaErr = decodeAlpha(f.alpha, f.width, f.height)
+	}
+	var m *image.NRGBA
+	err := vp8.DecodeRows(f.data, func(p *vp8.Picture, first, from, to int) {
+		if m == nil { // not earlier, as the data may be bad
+			m = image.NewNRGBA(image.Rect(0, 0, f.width, f.height))
+		}
+		if alphaErr == nil {
+			convertRows(m, p, alpha, first, from, to)
+		}
+	})
+	if err != nil {
+		return nil, FormatError(err.Error())
+	}
+	if alphaErr != nil {
+		return nil, alphaErr
+	}
+	return m, nil
 }
 
 // A canvas is what an animation shows. It starts out transparent. The format

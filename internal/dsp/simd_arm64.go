@@ -247,3 +247,53 @@ func loadRGBASIMD(dst []uint32, src []byte) (int, bool) {
 func mulHighU(a, k archsimd.Uint16x8) archsimd.Uint16x8 {
 	return high16(a.MulWiden(k), a.HiToLo().MulWiden(k.HiToLo()))
 }
+
+var sides = [16]uint8{0, 255, 1, 255, 2, 255, 3, 255, 5, 255, 6, 255, 7, 255, 8, 255}
+
+// sumSides returns, in the first element, the sum of the samples on the left of
+// a 4x4 block, which are elements 0 to 3, and above it, which are 5 to 8.
+func sumSides(b archsimd.Uint8x16) archsimd.Uint16x8 {
+	s := lookup(b, archsimd.LoadUint8x16Array(&sides)).ReshapeToUint16s()
+	s = s.ConcatAddPairs(s)
+	s = s.ConcatAddPairs(s)
+	return s.ConcatAddPairs(s)
+}
+
+// expandSIMD converts whole vectors and returns the number of samples done. The
+// scale and the rounding have 16 bits. Adding up what their bytes contribute
+// separately stays within 16 bits as well.
+func expandSIMD(p []byte, k *expandConsts) int {
+	black := archsimd.BroadcastUint8x16(k.black)
+	high := archsimd.BroadcastUint16x8(k.scale >> 8)
+	low := archsimd.BroadcastUint16x8(k.scale & 255)
+	roundHigh := archsimd.BroadcastUint16x8(k.round >> 8)
+	roundLow := archsimd.BroadcastUint16x8(k.round & 255)
+	offset := archsimd.BroadcastInt16x8(int16(k.offset))
+	expand := func(v i16x8) u8x16 {
+		w := v.ToBits()
+		w = w.MulAdd(high, w.MulAdd(low, roundLow).ShiftAllRight(8).Add(roundHigh)).ShiftAllRight(8)
+		return v.Add(w.BitsToInt16()).Sub(offset).SaturateToUint8()
+	}
+	n := 0
+	for ; n+16 <= len(p); n += 16 {
+		q := (*[16]byte)(p[n:])
+		lo, hi := widen(archsimd.LoadUint8x16Array(q).SubSaturated(black))
+		joinHalves(expand(lo), expand(hi)).StoreArray(q)
+	}
+	return n
+}
+
+// outerSteps returns (27*v+63)>>7, (18*v+63)>>7 and (9*v+63)>>7.
+func outerSteps(v i8x16) (a1, a2, a3 i8x16) {
+	// The high bytes of twice the sums are the results.
+	k := archsimd.BroadcastInt8x16(18)
+	round := archsimd.BroadcastInt16x8(126)
+	lo, hi := v.MulWiden(k), v.HiToLo().MulWiden(k)
+	sumLo, sumHi := lo.Add(round), hi.Add(round)
+	a3 = sumLo.ToBits().ReshapeToUint8s().ConcatOdd(sumHi.ToBits().ReshapeToUint8s()).BitsToInt8()
+	sumLo, sumHi = sumLo.Add(lo), sumHi.Add(hi)
+	a2 = sumLo.ToBits().ReshapeToUint8s().ConcatOdd(sumHi.ToBits().ReshapeToUint8s()).BitsToInt8()
+	sumLo, sumHi = sumLo.Add(lo), sumHi.Add(hi)
+	a1 = sumLo.ToBits().ReshapeToUint8s().ConcatOdd(sumHi.ToBits().ReshapeToUint8s()).BitsToInt8()
+	return
+}

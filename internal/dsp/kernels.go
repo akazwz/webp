@@ -189,17 +189,15 @@ func FilterColumns(a, b []byte, stride int, e Edge) {
 	filterScalar(b, 1, stride, e)
 }
 
-// FilterInnerColumns filters the three vertical edges inside a 16x16 block, from
-// left to right. The slice starts at the block.
-func FilterInnerColumns(p []byte, stride int, e Edge) {
+// FilterLuma filters the edges of a 16x16 block at p[o], except for the one on the
+// left, which must be done: the vertical edges inside the block from left to
+// right, then, if top is set, the one above, and then the horizontal ones inside.
+func FilterLuma(p []byte, o, stride int, top bool, outer, inner Edge) {
 	if useSIMD {
-		filterInnerColumnsSIMD(p, stride, e)
+		filterLumaSIMD(p, o, stride, top, outer, inner)
 		return
 	}
-	for i := 0; i < 12; i += 4 {
-		filterScalar(p[i:], 1, stride, e)
-		filterScalar(p[i+8*stride:], 1, stride, e)
-	}
+	filterLumaScalar(p, o, stride, top, outer, inner)
 }
 
 // Fill16 sets a 16x16 block to v.

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/akazwz/webp/internal/testimage"
+	"github.com/akazwz/webp/internal/vp8"
 )
 
 // The tests in this file compare the decoder with that of libwebp. They need
@@ -78,7 +79,7 @@ func samples(data []byte) (format string, s []byte, err error) {
 		}
 		return "-pam", m.Pix, nil
 	}
-	p, alpha, err := f.decodeLossy(nil)
+	p, alpha, err := f.decodeLossy(vp8.NewPicture, nil)
 	if err != nil {
 		return "-yuv", nil, err
 	}
@@ -406,6 +407,9 @@ func FuzzReference(f *testing.F) {
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if len(data) > 20 && string(data[12:16]) == "VP8X" && data[20]&flagAnimation != 0 {
 			return // dwebp decodes only still images
+		}
+		if !bytes.HasPrefix(data, []byte("RIFF")) {
+			return // dwebp also decodes frames without a container
 		}
 		if c, err := DecodeConfig(bytes.NewReader(data)); err == nil && c.Width*c.Height > 1<<18 {
 			return

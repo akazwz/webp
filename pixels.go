@@ -1,9 +1,11 @@
 package webp
 
 import (
+	"bytes"
 	"image"
 	"image/color"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -400,26 +402,39 @@ var limitedY, limitedC = func() (ly, lc [256]byte) {
 func toNRGBA(p *vp8.Picture, alpha []byte) *image.NRGBA {
 	w, h := p.Width, p.Height
 	m := image.NewNRGBA(image.Rect(0, 0, w, h))
-	cw, ch := (w+1)/2, (h+1)/2
-	stride := p.Stride()
-	forEachBand(w, h, func(from, to int) {
-		us, vs := make([]uint16, cw+2), make([]uint16, cw+2)
-		for y := from; y < to; y++ {
-			// The closest chroma samples weigh three times as much as the second
-			// closest, in both directions.
-			near := y / 2
-			far := min(max(near-1+y&1*2, 0), ch-1)
-			near, far = near*stride/2, far*stride/2
-			dsp.BlendChroma(us, p.U[near:][:cw], p.U[far:][:cw])
-			dsp.BlendChroma(vs, p.V[near:][:cw], p.V[far:][:cw])
-			var a []byte
-			if alpha != nil {
-				a = alpha[y*w:][:w]
-			}
-			dsp.YUVToNRGBA(m.Pix[y*m.Stride:], p.Y[y*stride:][:w], us, vs, a)
-		}
-	})
+	forEachBand(w, h, func(from, to int) { convertRows(m, p, alpha, 0, from, to) })
 	return m
+}
+
+// convertRows sets rows of m. Its row y is row y-first of p.
+func convertRows(m *image.NRGBA, p *vp8.Picture, alpha []byte, first, from, to int) {
+	w := m.Rect.Dx()
+	cw, ch := (w+1)/2, (m.Rect.Dy()+1)/2
+	stride := p.Stride()
+	us, vs := make([]uint16, cw+2), make([]uint16, cw+2)
+	var above [5][]byte
+	for y := from; y < to; y++ {
+		// The closest chroma samples weigh three times as much as the second
+		// closest, in both directions.
+		near := y / 2
+		far := min(max(near-1+y&1*2, 0), ch-1)
+		near, far = (near-first/2)*stride/2, (far-first/2)*stride/2
+		luma := p.Y[(y-first)*stride:][:w]
+		var a []byte
+		if alpha != nil {
+			a = alpha[y*w:][:w]
+		}
+		rows := [5][]byte{p.U[near:][:cw], p.U[far:][:cw], p.V[near:][:cw], p.V[far:][:cw], a}
+		// In flat images, many rows are the same as the one above.
+		if y > from && bytes.Equal(luma, p.Y[(y-1-first)*stride:][:w]) && slices.EqualFunc(rows[:], above[:], bytes.Equal) {
+			copy(m.Pix[y*m.Stride:][:4*w], m.Pix[(y-1)*m.Stride:])
+		} else {
+			dsp.BlendChroma(us, rows[0], rows[1])
+			dsp.BlendChroma(vs, rows[2], rows[3])
+			dsp.YUVToNRGBA(m.Pix[y*m.Stride:], luma, us, vs, a)
+		}
+		above = rows
+	}
 }
 
 // fromYCbCr copies the planes of a 4:2:0 image without a detour through RGB.
