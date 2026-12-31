@@ -123,6 +123,20 @@ func releaseUint32s(bp *[]uint32) {
 	}
 }
 
+// tokenHint estimates how many tokens to make room for. Flat images have few.
+func tokenHint(pix []uint32) int {
+	n, changes := len(pix), 0
+	for i := 1; i < n; i += 16 {
+		if pix[i] != pix[i-1] {
+			changes++
+		}
+	}
+	if changes < n/256 {
+		return n / 8
+	}
+	return n
+}
+
 func acquireTokens(capHint int) *[]token {
 	b, capNeed := poolBucket(capHint)
 	if b >= 0 {
@@ -238,6 +252,11 @@ func matchLength(a, b []uint32) int {
 	n := len(a)
 	b = b[:n]
 	i := 0
+	for ; i+8 <= n; i += 8 {
+		if *(*[8]uint32)(a[i:]) != *(*[8]uint32)(b[i:]) {
+			break
+		}
+	}
 	for ; i+4 <= n; i += 4 {
 		if a[i] != b[i] {
 			return i
@@ -339,21 +358,33 @@ func findMatches(pix []uint32, width, depth int) *matches {
 	cb := acquireInt32s(n)
 	defer releaseInt32s(cb)
 	chain := *cb
-	hashBits := min(bits.Len(uint(n))+1, maxHashBits)
+	hashBits := min(bits.Len(uint(n)), maxHashBits)
 	heads := make([]int32, 1<<hashBits) // plus one
 	shift := uint(32 - hashBits)
+	// Matches of two pixels do not pay if only green varies, but there are many.
+	third, varying := uint32(0x2c1b3c6d), uint32(0)
+	for _, p := range pix {
+		varying |= p ^ pix[0]
+	}
+	if varying&^0xff00 != 0 || depth > 24 {
+		third = 0
+	}
 	for i := 0; i+1 < n; i++ {
 		p0 := pix[i]
 		if i >= 2 && p0 == pix[i-1] && p0 == pix[i-2] && p0 == pix[i+1] {
 			chain[i] = -1
 			continue
 		}
-		h := (p0*0xc6a4a793 + pix[i+1]*0x5bd1e996) >> shift
+		h := (p0*0xc6a4a793 + pix[i+1]*0x5bd1e996 + pix[min(i+2, n-1)]*third) >> shift
 		chain[i] = heads[h] - 1
 		heads[h] = int32(i) + 1
 	}
 
 	forEachChunk(n, func(_, from, to int) {
+		if n <= chunkSize {
+			m.searchLocal(pix, chain, width, depth, max(from, 1), min(to, n-1), 0)
+			return
+		}
 		m.search(pix, chain, width, depth, max(from, 1), min(to, n-1))
 	})
 	return m
@@ -576,6 +607,7 @@ func (m *matches) searchLocal(pix []uint32, chain []int32, width, depth, from, t
 	mlen := m.length[:to]
 	mdist := m.dist[:to]
 	pixLocal := pix[chunkBase:]
+	misses := 0 // the number of searches since the last useful match
 	for i := to - 1; i >= from; {
 		longest := min(n-i, maxMatch)
 		cur := pix[i : i+longest]
@@ -610,6 +642,9 @@ func (m *matches) searchLocal(pix []uint32, chain []int32, width, depth, from, t
 		} else if best >= 32 {
 			limit >>= 1
 		}
+		if misses >= 128 {
+			limit = min(limit, 4)
+		}
 		stop := min(longest, niceLength)
 		missLimit := 0
 		if best < 3 {
@@ -633,13 +668,19 @@ func (m *matches) searchLocal(pix []uint32, chain []int32, width, depth, from, t
 			}
 			rel = int(chain[rel])
 		}
-		for {
-			mlen[i], mdist[i] = int32(best), int32(bestDist)
-			i--
-			if best == 0 || i < bestDist || i < from || pix[i] != pix[i-bestDist] {
-				break
-			}
+		if best >= 4 {
+			misses = 0
+		} else {
+			misses++
+		}
+		mlen[i], mdist[i] = int32(best), int32(bestDist)
+		i--
+		if best == 0 {
+			continue
+		}
+		for first := max(bestDist, from); i >= first && pix[i] == pix[i-bestDist]; i-- {
 			best = min(best+1, maxMatch)
+			mlen[i], mdist[i] = int32(best), int32(bestDist)
 		}
 	}
 }
@@ -1291,7 +1332,7 @@ func fastGreedyTokens(pix []uint32, width int) ([]token, *[]token, *histogram) {
 
 // greedyTokens takes long matches where they are found, looking ahead a bit.
 func greedyTokens(pix []uint32, width int, m *matches) ([]token, *[]token) {
-	bp := acquireTokens(len(pix))
+	bp := acquireTokens(tokenHint(pix))
 	tokens := *bp
 	for i := 0; i < len(pix); {
 		n := int(m.length[i])
@@ -1321,16 +1362,16 @@ func greedyTokens(pix []uint32, width int, m *matches) ([]token, *[]token) {
 // rowTokens copies only from the pixel to the left and the one above, whose
 // distance codes stay cheap.
 func rowTokens(pix []uint32, width int) ([]token, *[]token) {
-	bp := acquireTokens(len(pix))
+	bp := acquireTokens(tokenHint(pix))
 	tokens := *bp
 	for i := 0; i < len(pix); {
 		longest := min(len(pix)-i, maxMatch)
 		left, above := 0, 0
-		if i > 0 && pix[i] == pix[i-1] {
-			left = matchLength(pix[i:i+longest], pix[i-1:])
-		}
 		if i >= width && pix[i] == pix[i-width] {
 			above = matchLength(pix[i:i+longest], pix[i-width:])
+		}
+		if above < longest && i > 0 && pix[i] == pix[i-1] {
+			left = matchLength(pix[i:i+longest], pix[i-1:])
 		}
 		n, dist := left, 1
 		if above >= left {
@@ -1417,12 +1458,30 @@ func useCache(tokens []token, pix []uint32, hits []bool, bits int) []token {
 	return tokens
 }
 
+// greenLiterals reports whether the other channels of all literals are the same, as in
+// images with a palette. A cache does not help there: it has two symbols for a color
+// that needs only one.
+func greenLiterals(h *histogram) bool {
+	for _, base := range [3]int{histRed, histBlue, histAlpha} {
+		used := 0
+		for _, n := range h.counts[base : base+256] {
+			if n != 0 {
+				used++
+			}
+		}
+		if used > 1 {
+			return false
+		}
+	}
+	return true
+}
+
 // chooseCache returns the size of the color cache that suits the tokens best,
 // with the tokens and the cache hits for it. none must be the up-to-date
 // no-cache histogram of tokens.
 func chooseCache(tokens []token, pix []uint32, none *histogram, limit int, refine bool) (int, []token, []bool, *[]bool) {
 	limit = min(limit, max(bits.Len(uint(len(pix)))-2, 0))
-	if limit <= 0 {
+	if limit <= 0 || greenLiterals(none) {
 		return 0, tokens, nil, nil
 	}
 	var coarseBits [12]int
@@ -2055,7 +2114,7 @@ func optimalTokensGuided(pix []uint32, width int, m *matches, defaultModel *cost
 			sc = new(optimalScratch)
 		}
 		defer optimalScratchPool.Put(sc)
-		outBuf := acquireTokens(len(pix))
+		outBuf := acquireTokens(tokenHint(pix))
 		out := *outBuf
 		for i := range numParts {
 			from, to := i*chunkSize, min((i+1)*chunkSize, len(pix))
@@ -2158,8 +2217,8 @@ func optimalChunkDP(pix []uint32, width, basePos int, m *matches, model *costMod
 	n := len(pix)
 	costs, steps = costs[:n+1], steps[:n+1]
 	costs[0] = 0
-	for i := 1; i <= n; i++ {
-		costs[i] = math.MaxFloat32
+	for i := range costs[1:] {
+		costs[1+i] = math.MaxFloat32
 	}
 	lastDist, lastCode, lastDistSym := int32(0), uint32(0), 0
 	lastNearDist, lastNearCode, lastNearSym := int32(0), uint32(0), 0
@@ -2187,7 +2246,10 @@ func optimalChunkDP(pix []uint32, width, basePos int, m *matches, model *costMod
 		regionMask = (1 << regionBits) - 1
 		model = models[index[y>>regionBits*perRow+x>>regionBits]]
 	}
-	for i, p := range pix {
+	// The last literal, as neighbors are often equal.
+	litPixel, litCost, litModel := uint32(0), float32(0), (*costModel)(nil)
+	for i := 0; i < n; i++ {
+		p := pix[i]
 		if regional {
 			if x&regionMask == 0 {
 				model = models[index[y>>regionBits*perRow+x>>regionBits]]
@@ -2206,7 +2268,11 @@ func optimalChunkDP(pix []uint32, width, basePos int, m *matches, model *costMod
 			t = token{-1, idx}
 			c += model.cache[idx]
 		} else {
-			c += model.alpha[p>>24] + model.red[p>>16&255] + model.green[p>>8&255] + model.blue[p&255]
+			if p != litPixel || model != litModel {
+				litPixel, litModel = p, model
+				litCost = model.alpha[p>>24] + model.red[p>>16&255] + model.green[p>>8&255] + model.blue[p&255]
+			}
+			c += litCost
 		}
 		if c < costs[i+1] {
 			costs[i+1], steps[i+1] = c, t
@@ -2251,7 +2317,19 @@ func optimalChunkDP(pix []uint32, width, basePos int, m *matches, model *costMod
 		if end <= covered {
 			// Inside a long match, try this one only if it gets to its end at
 			// a lower cost.
-			if cost+model.length[prefixSym[(length-1)&(maxMatch-1)]] >= costs[end] {
+			sym := prefixSym[(length-1)&(maxMatch-1)]
+			if cost+model.length[sym] >= costs[end] {
+				if regional || hasNear || length < 8 {
+					continue
+				}
+				// The next pixels have the same outcome while the costs up to
+				// them, the match, and the symbol of its length are the same.
+				same, d, raw := costs[i], mDist[i], i+int(rawL)
+				for last := end - int(longestOf[sym-1]) - 1; i < last; i++ {
+					if costs[i+1] != same || costs[i+2] > same || mDist[i+1] != d || i+1+int(mLen[i+1]) != raw {
+						break
+					}
+				}
 				continue
 			}
 		} else if length >= longMatch {
@@ -2271,6 +2349,12 @@ func optimalChunkDP(pix []uint32, width, basePos int, m *matches, model *costMod
 					t.n++
 				}
 				from = to + 1
+			}
+			if length == maxMatch && !regional && !hasNear {
+				// In larger flat areas, one match follows the other.
+				for d := mDist[i]; i+2 < end && mLen[i+2] == maxMatch && mDist[i+2] == d; {
+					i++
+				}
 			}
 			continue
 		}

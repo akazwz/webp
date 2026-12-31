@@ -102,11 +102,15 @@ func encodeRaw(pix []uint32, width, height int, effort Effort, owned bool, prefi
 	return slices.MinFunc(results, func(a, b []byte) int { return len(a) - len(b) })
 }
 
-// EstimateRaw returns about how many bytes EncodeRaw makes, which is good enough
-// to compare variants of an image.
+// EstimateRaw returns about how many bytes EncodeRaw makes from an image where only
+// green varies, which is good enough to compare variants of it.
 func EstimateRaw(pix []uint32, width, height int) int {
 	e := (&encoder{pix: pix, width: width, height: height, effort: EffortDefault}).sample()
-	return e.trialSize(e.plans(palette(e.pix))[0])
+	colors := palette(e.pix)
+	if len(pix) <= 1<<14 {
+		return e.trialSize(plan{colors: colors}) // choosing would take longer
+	}
+	return e.trialSize(e.plans(colors)[0])
 }
 
 type encoder struct {
@@ -130,6 +134,8 @@ type plan struct {
 // repetitions.
 const smallPalette = 1 << 17
 
+const minRegionTokens = 16
+
 // plans returns the transforms worth trying, judging by how well they
 // concentrate the values of the channels.
 func (e *encoder) plans(colors []uint32) []plan {
@@ -138,7 +144,7 @@ func (e *encoder) plans(colors []uint32) []plan {
 	if colors != nil {
 		regionBits = 5
 	}
-	if colors != nil && n <= smallPalette {
+	if colors != nil && n <= smallPalette && (n > 1<<15 || e.effort == EffortBest) {
 		regionBits = 4
 		if e.effort == EffortBest {
 			regionBits = 3
@@ -369,7 +375,19 @@ func (e *encoder) plans(colors []uint32) []plan {
 			// Textures are smaller if their indices are predicted.
 			byLuma := indexed
 			byLuma.colors, byLuma.predict, byLuma.tileBits = lumaPalette(colors), true, tileBits
-			if s := e.sample(); s.trialSize(byLuma) < s.trialSize(indexed) {
+			// Flat ones hardly have anything to predict.
+			distinct := 0
+			for _, k := range direct[1] {
+				distinct += int(k)
+			}
+			if distinct < n/16 {
+				return []plan{indexed}
+			}
+			s := e.sampleTexture()
+			trials := [2]plan{indexed, byLuma}
+			var sizes [2]int
+			par.Do(par.Workers(2), 2, func(i int) { sizes[i] = s.trialSize(trials[i]) })
+			if sizes[1] < sizes[0] {
 				return []plan{byLuma}
 			}
 		}
@@ -409,13 +427,31 @@ func (e *encoder) plans(colors []uint32) []plan {
 // images, it takes only every fourth band of rows.
 func (e *encoder) sample() *encoder {
 	const band = 32
+	if len(e.pix) < 1<<18 || e.height < 8*band {
+		return e.sampleBands(e.height, 1)
+	}
+	return e.sampleBands(band, 4)
+}
+
+// sampleTexture is sample for small images with a palette.
+func (e *encoder) sampleTexture() *encoder {
+	switch n := len(e.pix); {
+	case n >= 1<<15 && e.height >= 128:
+		return e.sampleBands(32, 2)
+	case n >= 1<<14 && e.height >= 64:
+		return e.sampleBands(16, 2)
+	}
+	return e.sampleBands(e.height, 1)
+}
+
+func (e *encoder) sampleBands(band, every int) *encoder {
 	s := *e
 	s.effort = EffortFast
-	if len(e.pix) < 1<<18 || e.height < 8*band {
+	if every == 1 {
 		return &s
 	}
 	s.pix, s.height = nil, 0
-	for y := band; y+band <= e.height; y += 4 * band {
+	for y := band; y+band <= e.height; y += every * band {
 		s.pix = append(s.pix, e.pix[y*e.width:(y+band)*e.width]...)
 		s.height += band
 	}
@@ -578,6 +614,13 @@ func (e *encoder) tokenize(pix []uint32, width, maxCache int, skipRow, keepMatch
 		defer releaseBools(hitsBuf)
 	}
 	bestCost := float32(0)
+	few := len(pix) / 32
+	if greenLiterals(hTok) {
+		few *= 2
+	}
+	if !best && len(tokens) > len(pix)-few {
+		rounds = 0 // hardly any matches to choose from
+	}
 	if rounds > 0 {
 		var h *histogram
 		h, bestCost = histOf(tokens, cacheBits)
@@ -668,6 +711,10 @@ func (e *encoder) putMainImage(w *bitWriter, pix []uint32, width, regionBits int
 		w.put(uint32(cacheBits), 4)
 	}
 
+	// Regions with few symbols do not pay for codes of their own.
+	for e.effort != EffortBest && regionBits < 9 && tiles(width, regionBits)*tiles(e.height, regionBits) > max(len(tokens)/minRegionTokens, 1) {
+		regionBits++
+	}
 	perRow := tiles(width, regionBits)
 	regionRows := tiles(e.height, regionBits)
 	numRegions := perRow * regionRows

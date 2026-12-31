@@ -209,6 +209,8 @@ func coarse(regions []*histogram) ([]*histogram, *[]uint32, *[]histogram, *[]sym
 	return out, arenaBuf, histArenaBuf, symArenaBuf
 }
 
+const maxTries = 32
+
 // mergeRandomly reduces the number of groups by merging the best of a few
 // randomly chosen pairs at a time.
 func mergeRandomly(groups []*histogram, maxGroups int) []*histogram {
@@ -220,7 +222,7 @@ func mergeRandomly(groups []*histogram, maxGroups int) []*histogram {
 	failures := 0
 	for len(groups) > maxGroups && failures < len(groups)/2 {
 		bestA, bestB, bestSaving := 0, 0, float32(0)
-		for range len(groups) / 2 {
+		for range min(len(groups)/2, maxTries) {
 			a, b := random(len(groups)), random(len(groups)-1)
 			if b >= a {
 				b++

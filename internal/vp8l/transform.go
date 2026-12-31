@@ -1079,6 +1079,13 @@ func lumaPalette(colors []uint32) []uint32 {
 // chainPalette orders colors so that each is followed by the closest one left.
 // Similar colors then have close indices, which makes indices predictable.
 func chainPalette(colors []uint32) []uint32 {
+	varying := uint32(0)
+	for _, c := range colors {
+		varying |= c ^ colors[0]
+	}
+	if varying&^0xff00 == 0 {
+		return colors // sorted by the only channel
+	}
 	out := slices.Clone(colors)
 	last := uint32(0)
 	for i := range out {
@@ -1104,6 +1111,17 @@ func applyPalette(pix []uint32, width, height int, colors []uint32) (packed []ui
 	packed = make([]uint32, packedWidth*height)
 	lookup := newColorIndex(colors)
 	last, index := colors[0], uint32(0)
+	if bits == 0 {
+		v := uint32(black)
+		for i, p := range pix[:len(packed)] {
+			if p != last {
+				last = p
+				v = black | lookup.of(p)<<8
+			}
+			packed[i] = v
+		}
+		return packed, packedWidth
+	}
 	for y := range height {
 		out := packed[y*packedWidth:][:packedWidth]
 		for x, p := range pix[y*width:][:width] {
