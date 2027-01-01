@@ -354,7 +354,7 @@ func copyRow4(dst, src []byte) {
 
 func (e *mbEncoder) cost16(s *modeScore) int {
 	top, left := e.topInCtx[e.x], e.leftCtx
-	cost := e.blockCostFull(typeI16DC, 0, int(top[contextDC]+left[contextDC]), &s.dc, s.dcMask)
+	cost := e.blockCost(typeI16DC, 0, int(top[contextDC]+left[contextDC]), &s.dc, s.dcMask)
 	for y := range s.luma {
 		for x := range s.luma[y] {
 			cost += e.contextCost(typeI16AC, 1, &top[x], &left[y], &s.luma[y][x], uint16(s.lumaMask[y]>>(16*x)))
@@ -365,7 +365,7 @@ func (e *mbEncoder) cost16(s *modeScore) int {
 
 // contextCost is blockCost, updating the contexts on both sides.
 func (e *mbEncoder) contextCost(typ, first int, t, l *uint8, levels *block, nonZero uint16) int {
-	cost := e.blockCostFull(typ, first, int(*t+*l), levels, nonZero)
+	cost := e.blockCost(typ, first, int(*t+*l), levels, nonZero)
 	nz := uint8(min(nonZero, 1))
 	*t, *l = nz, nz
 	return cost
@@ -482,7 +482,7 @@ func (e *mbEncoder) choose4() {
 				if mode > 0 && bits.OnesCount16(mk&^1) <= flatLimitI4 {
 					rt = flatPenalty
 				}
-				rt += e.blockCostFull(typeI4, 0, ctx, &lv4[k], mk)
+				rt += e.blockCost(typeI4, 0, ctx, &lv4[k], mk)
 				rates[k] = rt
 				fullScores[k] = baseScores[k] + int64(rt)*seg.lambdaI4
 			}
@@ -506,8 +506,7 @@ func (e *mbEncoder) choose4() {
 			}
 			dsp.Texture4(rec, &texture)
 			// Rank all 4 candidates by base score in registers, then evaluate
-			// exact rates with early-exit bounds so modes that cannot reach
-			// top-2 skip blockCost.
+			// exact rates, except for modes that cannot reach the top 2.
 			for k, mode := range modes {
 				texture[k] = int32((seg.lambdaTexture*textureLoss(texture[k], srcTex) + 128) >> 8)
 				baseScores[k] = 256*int64(sse[k]+texture[k]) + int64(modeCosts[mode])*seg.lambdaI4
@@ -541,7 +540,7 @@ func (e *mbEncoder) choose4() {
 					rt = flatPenalty
 				}
 				if idx < 2 {
-					rt += e.blockCostFull(typeI4, 0, ctx, &lv4[k], mk)
+					rt += e.blockCost(typeI4, 0, ctx, &lv4[k], mk)
 					rates[k] = rt
 					fullScores[k] = baseScores[k] + int64(rt)*seg.lambdaI4
 					if idx == 1 && (fullScores[r1] < fullScores[r0] || (fullScores[r1] == fullScores[r0] && r1 < r0)) {
@@ -557,8 +556,7 @@ func (e *mbEncoder) choose4() {
 					fullScores[k] = maxScore
 					continue
 				}
-				lim := int((ceil - 1 - baseScores[k]) / seg.lambdaI4)
-				rt += e.blockCost(typeI4, 0, ctx, &lv4[k], mk, lim-rt)
+				rt += e.blockCost(typeI4, 0, ctx, &lv4[k], mk)
 				rates[k] = rt
 				sc := baseScores[k] + int64(rt)*seg.lambdaI4
 				fullScores[k] = sc
@@ -605,7 +603,7 @@ func (e *mbEncoder) choose4() {
 			if mode > 0 && bits.OnesCount16(tm&^1) <= flatLimitI4 {
 				trt = flatPenalty
 			}
-			trt += e.blockCostFull(typeI4, 0, ctx, &tlv, tm)
+			trt += e.blockCost(typeI4, 0, ctx, &tlv, tm)
 			tsc := 256*int64(tsse2[0]+ttex) + int64(int(modeCosts[mode])+trt)*seg.lambdaI4
 			if tsc < bestScore {
 				bestMode, bestMask, bestLevels = mode, tm, tlv
