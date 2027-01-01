@@ -25,13 +25,55 @@ func predictRow(out, row, top []uint32, from, to, mode int) {
 		return
 	}
 	cur, left, t, tl, tr = cur[:n], left[:n], t[:n], tl[:n], tr[:n]
-	i := 0
-	for ; i+1 < n; i += 2 {
-		p := predictPair(loadPair(left, i), loadPair(t, i), loadPair(tl, i), loadPair(tr, i), mode)
-		r := subPairs(loadPair(cur, i), p)
-		out[i], out[i+1] = uint32(r), uint32(r>>32)
+	// One loop for each mode, as choosing for every pair takes longer.
+	switch mode {
+	case 0:
+		for i := 0; i+1 < n; i += 2 {
+			storePair(out, i, subPairs(loadPair(cur, i), black<<32|black))
+		}
+	case 1, 2, 3, 4:
+		from := [4][]uint32{left, t, tr, tl}[mode-1][:n]
+		for i := 0; i+1 < n; i += 2 {
+			storePair(out, i, subPairs(loadPair(cur, i), loadPair(from, i)))
+		}
+	case 5:
+		for i := 0; i+1 < n; i += 2 {
+			storePair(out, i, subPairs(loadPair(cur, i), averagePairs(averagePairs(loadPair(left, i), loadPair(tr, i)), loadPair(t, i))))
+		}
+	case 6:
+		for i := 0; i+1 < n; i += 2 {
+			storePair(out, i, subPairs(loadPair(cur, i), averagePairs(loadPair(left, i), loadPair(tl, i))))
+		}
+	case 7:
+		for i := 0; i+1 < n; i += 2 {
+			storePair(out, i, subPairs(loadPair(cur, i), averagePairs(loadPair(left, i), loadPair(t, i))))
+		}
+	case 8:
+		for i := 0; i+1 < n; i += 2 {
+			storePair(out, i, subPairs(loadPair(cur, i), averagePairs(loadPair(tl, i), loadPair(t, i))))
+		}
+	case 9:
+		for i := 0; i+1 < n; i += 2 {
+			storePair(out, i, subPairs(loadPair(cur, i), averagePairs(loadPair(t, i), loadPair(tr, i))))
+		}
+	case 10:
+		for i := 0; i+1 < n; i += 2 {
+			storePair(out, i, subPairs(loadPair(cur, i), averagePairs(averagePairs(loadPair(left, i), loadPair(tl, i)), averagePairs(loadPair(t, i), loadPair(tr, i)))))
+		}
+	case 11:
+		for i := 0; i+1 < n; i += 2 {
+			storePair(out, i, subPairs(loadPair(cur, i), selectPair(loadPair(left, i), loadPair(t, i), loadPair(tl, i))))
+		}
+	case 12:
+		for i := 0; i+1 < n; i += 2 {
+			storePair(out, i, subPairs(loadPair(cur, i), clampedGradientPair(loadPair(left, i), loadPair(t, i), loadPair(tl, i))))
+		}
+	case 13:
+		for i := 0; i+1 < n; i += 2 {
+			storePair(out, i, subPairs(loadPair(cur, i), clampedHalfPair(loadPair(left, i), loadPair(t, i), loadPair(tl, i))))
+		}
 	}
-	if i < n {
+	if i := n - 1; n&1 != 0 {
 		p := predictPair(uint64(left[i]), uint64(t[i]), uint64(tl[i]), uint64(tr[i]), mode)
 		out[i] = subPixels(cur[i], uint32(p))
 	}

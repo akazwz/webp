@@ -1,5 +1,7 @@
 package dsp
 
+import "encoding/binary"
+
 func forwardDCT4Scalar(src, pred []byte, out *[4]Block) {
 	for b := range out {
 		forwardDCTScalar(src[4*b:], pred[4*b:], &out[b])
@@ -172,23 +174,44 @@ func texture2Scalar(p []byte, out *[2]int32) {
 }
 
 func textureScalar(p []byte) int32 {
-	var t [16]int32
-	for i := 0; i < 4; i++ {
-		r := p[i*Stride:][:4]
-		a0, a1 := int32(r[0])+int32(r[2]), int32(r[1])+int32(r[3])
-		a2, a3 := int32(r[1])-int32(r[3]), int32(r[0])-int32(r[2])
-		t[4*i], t[4*i+1], t[4*i+2], t[4*i+3] = a0+a1, a3+a2, a3-a2, a0-a1
-	}
-	var sum int32
-	for i := 0; i < 4; i++ {
-		a0, a1 := t[i]+t[8+i], t[4+i]+t[12+i]
-		a2, a3 := t[4+i]-t[12+i], t[i]-t[8+i]
-		sum += int32(spectralWeights[i])*abs(a0+a1) +
-			int32(spectralWeights[4+i])*abs(a3+a2) +
-			int32(spectralWeights[8+i])*abs(a3-a2) +
-			int32(spectralWeights[12+i])*abs(a0-a1)
-	}
-	return sum
+	// Four columns at a time, in lanes of 16 bits. They may be negative: a word is
+	// then the sum of its lanes, each in its place.
+	r0, r1 := spreadBytes(loadU32(p)), spreadBytes(loadU32(p[Stride:]))
+	r2, r3 := spreadBytes(loadU32(p[2*Stride:])), spreadBytes(loadU32(p[3*Stride:]))
+	a0, a1, a2, a3 := r0+r2, r1+r3, r1-r3, r0-r2
+	r0, r1, r2, r3 = transposeLanes(a0+a1+Bias, a3+a2+Bias, a3-a2+Bias, a0-a1+Bias)
+	r0, r1, r2, r3 = r0-Bias, r1-Bias, r2-Bias, r3-Bias
+	a0, a1, a2, a3 = r0+r2, r1+r3, r1-r3, r0-r2
+	// The weights are symmetric, so it does not matter that this is transposed.
+	return weightedSum(a0+a1, 38, 32, 20, 9) + weightedSum(a3+a2, 32, 28, 17, 7) +
+		weightedSum(a3-a2, 20, 17, 10, 4) + weightedSum(a0-a1, 9, 7, 4, 2)
+}
+
+func loadU32(b []byte) uint32 { return binary.LittleEndian.Uint32(b) }
+
+// spreadBytes puts four bytes into lanes of 16 bits.
+func spreadBytes(v uint32) uint64 {
+	x := uint64(v)
+	x = (x | x<<16) & 0x0000ffff0000ffff
+	return (x | x<<8) & LowBytes
+}
+
+// transposeLanes turns rows of four lanes into columns.
+func transposeLanes(a, b, c, d uint64) (uint64, uint64, uint64, uint64) {
+	const even = 0x0000ffff0000ffff
+	ab0, ab1 := a&even|b&even<<16, a>>16&even|b&^even
+	cd0, cd1 := c&even|d&even<<16, c>>16&even|d&^even
+	return ab0&0xffffffff | cd0<<32, ab1&0xffffffff | cd1<<32, ab0>>32 | cd0>>32<<32, ab1>>32 | cd1>>32<<32
+}
+
+// weightedSum returns the sum of the absolute values of four lanes times weights.
+func weightedSum(x uint64, w0, w1, w2, w3 uint64) int32 {
+	x += Bias
+	negative := ^x >> 15 & Every16
+	x = (x ^ Bias ^ negative*0xffff) + negative
+	// The upper halves of these products are sums of two products.
+	const even = 0x0000ffff0000ffff
+	return int32((x&even*(w0<<32|w2))>>32 + (x>>16&even*(w1<<32|w3))>>32)
 }
 
 func abs(v int32) int32 {
