@@ -580,43 +580,41 @@ func (e *mbEncoder) choose4() {
 		bestScore := fullScores[r0]
 		bestRec := rec[4*r0:]
 
-		evalTrellis := func(k int) {
-			mode := modes[k]
-			tc := rawCoeffs[k]
-			var tlv block
-			tm := e.trellis(&tc, &tlv, ctx, typeI4, &seg.y1, seg.trellisI4)
-			if tm == uint16(masks>>(16*k)) && tlv == lv4[k] {
-				return
-			}
-			p := cand[4*k:]
-			copy4x4(trecBuf[:], p)
-			if tm == 1 {
-				dsp.AddDC(trecBuf[:], (int(tc[0])+4)>>3)
-			} else if tm != 0 {
-				dsp.InverseDCT(trecBuf[:], &tc)
-			}
-			var tsse2, ttex2 [2]int32
-			dsp.SSE2(e.src4[:], trecBuf[:], &tsse2)
-			dsp.Texture2(trecBuf[:], &ttex2)
-			ttex := int32((seg.lambdaTexture*textureLoss(ttex2[0], srcTex) + 128) >> 8)
-			trt := 0
-			if mode > 0 && bits.OnesCount16(tm&^1) <= flatLimitI4 {
-				trt = flatPenalty
-			}
-			trt += e.blockCost(typeI4, 0, ctx, &tlv, tm)
-			tsc := 256*int64(tsse2[0]+ttex) + int64(int(modeCosts[mode])+trt)*seg.lambdaI4
-			if tsc < bestScore {
-				bestMode, bestMask, bestLevels = mode, tm, tlv
-				bestSSE, bestTex, bestRate, bestScore = tsse2[0], ttex, trt, tsc
-				copy4x4(bestTrellisRec[:], trecBuf[:])
-				bestRec = bestTrellisRec[:]
-			}
-		}
-
 		if e.opts.Effort == EffortBest {
-			evalTrellis(r0)
-			if fullScores[r1] < bestScore+bestScore>>4+4096 {
-				evalTrellis(r1)
+			for n, k := range [2]int{r0, r1} {
+				if n == 1 && fullScores[k] >= bestScore+bestScore>>4+4096 {
+					break
+				}
+				mode := modes[k]
+				tc := rawCoeffs[k]
+				var tlv block
+				tm := e.trellis(&tc, &tlv, ctx, typeI4, &seg.y1, seg.trellisI4)
+				if tm == uint16(masks>>(16*k)) && tlv == lv4[k] {
+					continue
+				}
+				p := cand[4*k:]
+				copy4x4(trecBuf[:], p)
+				if tm == 1 {
+					dsp.AddDC(trecBuf[:], (int(tc[0])+4)>>3)
+				} else if tm != 0 {
+					dsp.InverseDCT(trecBuf[:], &tc)
+				}
+				var tsse2, ttex2 [2]int32
+				dsp.SSE2(e.src4[:], trecBuf[:], &tsse2)
+				dsp.Texture2(trecBuf[:], &ttex2)
+				ttex := int32((seg.lambdaTexture*textureLoss(ttex2[0], srcTex) + 128) >> 8)
+				trt := 0
+				if mode > 0 && bits.OnesCount16(tm&^1) <= flatLimitI4 {
+					trt = flatPenalty
+				}
+				trt += e.blockCost(typeI4, 0, ctx, &tlv, tm)
+				tsc := 256*int64(tsse2[0]+ttex) + int64(int(modeCosts[mode])+trt)*seg.lambdaI4
+				if tsc < bestScore {
+					bestMode, bestMask, bestLevels = mode, tm, tlv
+					bestSSE, bestTex, bestRate, bestScore = tsse2[0], ttex, trt, tsc
+					copy4x4(bestTrellisRec[:], trecBuf[:])
+					bestRec = bestTrellisRec[:]
+				}
 			}
 		}
 
