@@ -2,6 +2,7 @@ package vp8l
 
 import (
 	"encoding/binary"
+	"runtime"
 	"slices"
 	"sync"
 
@@ -1613,7 +1614,8 @@ func writeTokensMultiFlat(w *bitWriter, codes []*codeSet, index []uint32, tokens
 	var cGreen256, cRed, cBlue, cAlpha *[256]uint32
 	csEnd := -1
 	if allOpaque {
-		for _, t := range tokens {
+		for i := 0; i < len(tokens); i++ {
+			t := tokens[i]
 			if x >= csEnd {
 				for x >= width {
 					x -= width
@@ -1632,6 +1634,13 @@ func writeTokensMultiFlat(w *bitWriter, codes []*codeSet, index []uint32, tokens
 			}
 			switch {
 			case t.n == 0:
+				if fewRegisters && i+4 <= len(tokens) && tokens[i+1].n|tokens[i+2].n|tokens[i+3].n == 0 {
+					var k int
+					k, off, bits, n = writeLiterals(dst, tokens[i:min(len(tokens), i+csEnd-x)], cGreen256, cRed, cBlue, off, bits, n)
+					x += k
+					i += k - 1
+					continue
+				}
 				v0 := cGreen256[t.v>>8&255]
 				v1 := cRed[t.v>>16&255]
 				v2 := cBlue[t.v&255]
@@ -1665,7 +1674,8 @@ func writeTokensMultiFlat(w *bitWriter, codes []*codeSet, index []uint32, tokens
 		w.buf, w.bits, w.n = dst[:off], bits, n
 		return
 	}
-	for _, t := range tokens {
+	for i := 0; i < len(tokens); i++ {
+		t := tokens[i]
 		if x >= csEnd {
 			for x >= width {
 				x -= width
@@ -1685,6 +1695,13 @@ func writeTokensMultiFlat(w *bitWriter, codes []*codeSet, index []uint32, tokens
 		}
 		switch {
 		case t.n == 0:
+			if fewRegisters && i+4 <= len(tokens) && tokens[i+1].n|tokens[i+2].n|tokens[i+3].n == 0 {
+				var k int
+				k, off, bits, n = writeLiteralsAlpha(dst, tokens[i:min(len(tokens), i+csEnd-x)], cGreen256, cRed, cBlue, cAlpha, off, bits, n)
+				x += k
+				i += k - 1
+				continue
+			}
 			v0 := cGreen256[t.v>>8&255]
 			v1 := cRed[t.v>>16&255]
 			bits |= uint64(v0>>16) << (n & 63)
@@ -1724,6 +1741,69 @@ func writeTokensMultiFlat(w *bitWriter, codes []*codeSet, index []uint32, tokens
 		}
 	}
 	w.buf, w.bits, w.n = dst[:off], bits, n
+}
+
+// fewRegisters is whether the loop for all tokens keeps many variables in memory.
+// Elsewhere, calls for short runs of literals take longer than they save.
+const fewRegisters = runtime.GOARCH == "amd64" || runtime.GOARCH == "386"
+
+// writeLiterals writes the opaque pixels before the first other token, or fewer if
+// the buffer is almost full, and returns how many. It is apart from the loop for all
+// tokens so that its variables stay in registers.
+//
+//go:noinline
+func writeLiterals(dst []byte, tokens []token, green, red, blue *[256]uint32, off int, bits uint64, n uint) (int, int, uint64, uint) {
+	for i, t := range tokens {
+		if t.n != 0 || off+8 > len(dst) {
+			return i, off, bits, n
+		}
+		v := green[t.v>>8&255]
+		bits |= uint64(v>>16) << (n & 63)
+		n += uint(v & 0xffff)
+		v = red[t.v>>16&255]
+		bits |= uint64(v>>16) << (n & 63)
+		n += uint(v & 0xffff)
+		v = blue[t.v&255]
+		bits |= uint64(v>>16) << (n & 63)
+		n += uint(v & 0xffff)
+		binary.LittleEndian.PutUint64(dst[off:], bits)
+		off += int(n >> 3)
+		bits >>= n & 56
+		n &= 7
+	}
+	return len(tokens), off, bits, n
+}
+
+// writeLiteralsAlpha is writeLiterals for pixels that are not all opaque.
+//
+//go:noinline
+func writeLiteralsAlpha(dst []byte, tokens []token, green, red, blue, alpha *[256]uint32, off int, bits uint64, n uint) (int, int, uint64, uint) {
+	for i, t := range tokens {
+		if t.n != 0 || off+16 > len(dst) {
+			return i, off, bits, n
+		}
+		v := green[t.v>>8&255]
+		bits |= uint64(v>>16) << (n & 63)
+		n += uint(v & 0xffff)
+		v = red[t.v>>16&255]
+		bits |= uint64(v>>16) << (n & 63)
+		n += uint(v & 0xffff)
+		binary.LittleEndian.PutUint64(dst[off:], bits)
+		off += int(n >> 3)
+		bits >>= n & 56
+		n &= 7
+		v = blue[t.v&255]
+		bits |= uint64(v>>16) << (n & 63)
+		n += uint(v & 0xffff)
+		v = alpha[t.v>>24]
+		bits |= uint64(v>>16) << (n & 63)
+		n += uint(v & 0xffff)
+		binary.LittleEndian.PutUint64(dst[off:], bits)
+		off += int(n >> 3)
+		bits >>= n & 56
+		n &= 7
+	}
+	return len(tokens), off, bits, n
 }
 
 func (c *codeSet) writeMatchFlat(dst []byte, off int, bits uint64, n uint, t token) (int, uint64, uint) {
