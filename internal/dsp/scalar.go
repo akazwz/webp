@@ -46,11 +46,17 @@ func forwardDCTScalar(src, pred []byte, out *Block) {
 
 func inverseDCT4Scalar(pred []byte, in *[4]Block, dst []byte) {
 	for b := range in {
-		inverseDCTScalar(pred[4*b:], &in[b], dst[4*b:])
+		inverseDCTSparse(pred[4*b:], &in[b], dst[4*b:])
 	}
 }
 
 func inverseDCT2Scalar(pred []byte, in *[2]Block, dst []byte) {
+	for b := range in {
+		inverseDCTSparse(pred[4*b:], &in[b], dst[4*b:])
+	}
+}
+
+func inverseDCT4FastScalar(pred []byte, in *[4]Block, dst []byte) {
 	for b := range in {
 		inverseDCTScalar(pred[4*b:], &in[b], dst[4*b:])
 	}
@@ -90,20 +96,41 @@ func clip8(v int32) byte { return byte(min(max(v, 0), 255)) }
 
 func inverseDCTScalar(pred []byte, in *Block, dst []byte) {
 	var t [16]int32
-	if *(*[8]int16)(in[8:]) == ([8]int16{}) { // as often after quantization
-		for i := 0; i < 4; i++ {
-			a, i1 := int32(in[i]), int32(in[4+i])
-			c, d := mulSin(i1), mulCos(i1)
-			t[i], t[4+i], t[8+i], t[12+i] = a+d, a+c, a-c, a-d
-		}
-	} else {
-		for i := 0; i < 4; i++ {
-			i0, i1, i2, i3 := int32(in[i]), int32(in[4+i]), int32(in[8+i]), int32(in[12+i])
-			a, b := i0+i2, i0-i2
-			c := mulSin(i1) - mulCos(i3)
-			d := mulCos(i1) + mulSin(i3)
-			t[i], t[4+i], t[8+i], t[12+i] = a+d, b+c, b-c, a-d
-		}
+	for i := 0; i < 4; i++ {
+		i0, i1, i2, i3 := int32(in[i]), int32(in[4+i]), int32(in[8+i]), int32(in[12+i])
+		a, b := i0+i2, i0-i2
+		c := mulSin(i1) - mulCos(i3)
+		d := mulCos(i1) + mulSin(i3)
+		t[i], t[4+i], t[8+i], t[12+i] = a+d, b+c, b-c, a-d
+	}
+	for i := 0; i < 4; i++ {
+		r := t[4*i:][:4]
+		dc := r[0] + 4
+		a, b := dc+r[2], dc-r[2]
+		c := mulSin(r[1]) - mulCos(r[3])
+		d := mulCos(r[1]) + mulSin(r[3])
+		p := pred[i*Stride:][:4]
+		o := dst[i*Stride:][:4]
+		o[0] = clip8(int32(p[0]) + (a+d)>>3)
+		o[1] = clip8(int32(p[1]) + (b+c)>>3)
+		o[2] = clip8(int32(p[2]) + (b-c)>>3)
+		o[3] = clip8(int32(p[3]) + (a-d)>>3)
+	}
+}
+
+// inverseDCTSparse is inverseDCTScalar with a shortcut for blocks without
+// coefficients in the lower half. That makes the encoder faster, but not the
+// decoder, which uses inverseDCTScalar for almost all blocks.
+func inverseDCTSparse(pred []byte, in *Block, dst []byte) {
+	if *(*[8]int16)(in[8:]) != ([8]int16{}) {
+		inverseDCTScalar(pred, in, dst)
+		return
+	}
+	var t [16]int32
+	for i := 0; i < 4; i++ {
+		a, i1 := int32(in[i]), int32(in[4+i])
+		c, d := mulSin(i1), mulCos(i1)
+		t[i], t[4+i], t[8+i], t[12+i] = a+d, a+c, a-c, a-d
 	}
 	for i := 0; i < 4; i++ {
 		r := t[4*i:][:4]

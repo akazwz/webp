@@ -33,10 +33,14 @@ func TestInverseDCTScalar(t *testing.T) {
 		for i := range pred {
 			pred[i] = byte(r.Uint32())
 		}
-		inverseDCTScalar(pred[:], &in, got[:])
 		reference(pred[:], &in, want[:])
+		inverseDCTScalar(pred[:], &in, got[:])
 		if got != want {
-			t.Fatalf("differs for %v", in)
+			t.Fatalf("inverseDCTScalar differs for %v", in)
+		}
+		inverseDCTSparse(pred[:], &in, got[:])
+		if got != want {
+			t.Fatalf("inverseDCTSparse differs for %v", in)
 		}
 	}
 }
