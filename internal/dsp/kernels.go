@@ -163,8 +163,8 @@ func FilterRows(a, b []byte, stride int, e Edge) {
 		filterRowsSIMD(a, b, stride, e)
 		return
 	}
-	filterScalar(a, stride, 1, e)
-	filterScalar(b, stride, 1, e)
+	filterRow8(a, stride, e)
+	filterRow8(b, stride, e)
 }
 
 // FilterRow filters a horizontal edge that is 16 samples long. The slice starts
@@ -174,8 +174,8 @@ func FilterRow(p []byte, stride int, e Edge) {
 		filterRowSIMD(p, stride, e)
 		return
 	}
-	filterScalar(p, stride, 1, e)
-	filterScalar(p[8:], stride, 1, e)
+	filterRow8(p, stride, e)
+	filterRow8(p[8:], stride, e)
 }
 
 // FilterColumns is FilterRows for vertical edges. Both slices start four
@@ -185,8 +185,8 @@ func FilterColumns(a, b []byte, stride int, e Edge) {
 		filterColumnsSIMD(a, b, stride, e)
 		return
 	}
-	filterScalar(a, 1, stride, e)
-	filterScalar(b, 1, stride, e)
+	filterColumn8(a, stride, e)
+	filterColumn8(b, stride, e)
 }
 
 // FilterLuma filters the edges of a 16x16 block at p[o], except for the one on the
