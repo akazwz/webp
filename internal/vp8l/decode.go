@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math/bits"
+	"runtime"
 	"sync"
 
 	"github.com/akazwz/webp/internal/dsp"
@@ -467,6 +468,10 @@ func (d *decoder) pixels(pix []uint32, done, width, cacheBits, regionBits, pBits
 	return d.pixelsNoCache(pix, width, regionBits, pBits, regions, groups, progress)
 }
 
+// alwaysFill tells whether to load bits for every pixel. Whether they are needed is
+// hard to predict. On amd64 that costs more than the load, but not on arm64.
+const alwaysFill = runtime.GOARCH == "amd64"
+
 //go:noinline
 func fillSlow(data []byte, pos int, bits uint64, n uint) (int, uint64, uint) {
 	for ; n < 56; n += 8 {
@@ -502,13 +507,14 @@ func (d *decoder) pixelsNoCache(pix []uint32, width, regionBits, pBits int, regi
 			end = i + min(regionSize-x&(regionSize-1), width-x)
 		}
 		for i < end {
-			if pos+8 <= dataLen {
-				// Always, as whether it is needed is hard to predict.
-				bits |= binary.LittleEndian.Uint64(data[pos:]) << (n & 63)
-				pos += int(63-n) >> 3
-				n |= 56
-			} else if n < 26 {
-				pos, bits, n = fillSlow(data, pos, bits, n)
+			if alwaysFill || n < 26 {
+				if pos+8 <= dataLen {
+					bits |= binary.LittleEndian.Uint64(data[pos:]) << (n & 63)
+					pos += int(63-n) >> 3
+					n |= 56
+				} else if n < 26 {
+					pos, bits, n = fillSlow(data, pos, bits, n)
+				}
 			}
 
 			c := packed[bits&packedMask]
@@ -729,13 +735,14 @@ func (d *decoder) pixelsWithCache(pix []uint32, done, width, cacheBits, regionBi
 			end = i + min(regionSize-x&(regionSize-1), width-x)
 		}
 		for i < end {
-			if pos+8 <= dataLen {
-				// Always, as whether it is needed is hard to predict.
-				bits |= binary.LittleEndian.Uint64(data[pos:]) << (n & 63)
-				pos += int(63-n) >> 3
-				n |= 56
-			} else if n < 26 {
-				pos, bits, n = fillSlow(data, pos, bits, n)
+			if alwaysFill || n < 26 {
+				if pos+8 <= dataLen {
+					bits |= binary.LittleEndian.Uint64(data[pos:]) << (n & 63)
+					pos += int(63-n) >> 3
+					n |= 56
+				} else if n < 26 {
+					pos, bits, n = fillSlow(data, pos, bits, n)
+				}
 			}
 
 			c := packed[bits&packedMask]
@@ -1359,18 +1366,24 @@ func undoPredictorRun(row, top []uint32, mode int) {
 		}
 	case 11:
 		for i := 1; i < n; i++ {
-			left = addPixels(row[i], selectPixel(left, top[i], top[i-1]))
+			left = addPixels(row[i], uint32(selectPair(uint64(left), uint64(top[i]), uint64(top[i-1]))))
 			row[i] = left
 		}
 	case 12:
+		left, topLeft := spread(left), spread(top[0])
 		for i := 1; i < n; i++ {
-			left = addPixels(row[i], clampedGradient(left, top[i], top[i-1]))
-			row[i] = left
+			t := spread(top[i])
+			left = (dsp.ClampLanes(left+(dsp.Bias+t-topLeft)) + spread(row[i])) & dsp.LowBytes
+			row[i] = gather(left)
+			topLeft = t
 		}
 	case 13:
+		left, topLeft := spread(left), spread(top[0])
 		for i := 1; i < n; i++ {
-			left = addPixels(row[i], clampedHalf(left, top[i], top[i-1]))
-			row[i] = left
+			t := spread(top[i])
+			left = (clampedHalfLanes((left+t)>>1&dsp.LowBytes, topLeft) + spread(row[i])) & dsp.LowBytes
+			row[i] = gather(left)
+			topLeft = t
 		}
 	default:
 		for i := 1; i < n; i++ {

@@ -25,68 +25,19 @@ func predictRow(out, row, top []uint32, from, to, mode int) {
 		n -= done
 	}
 	cur, left, t, tl, tr = cur[:n], left[:n], t[:n], tl[:n], tr[:n]
-	switch mode {
-	case 0:
-		for i, p := range cur {
-			out[i] = subPixels(p, black)
-		}
-	case 1:
-		for i, p := range cur {
-			out[i] = subPixels(p, left[i])
-		}
-	case 2:
-		for i, p := range cur {
-			out[i] = subPixels(p, t[i])
-		}
-	case 3:
-		for i, p := range cur {
-			out[i] = subPixels(p, tr[i])
-		}
-	case 4:
-		for i, p := range cur {
-			out[i] = subPixels(p, tl[i])
-		}
-	case 5:
-		for i, p := range cur {
-			out[i] = subPixels(p, average(average(left[i], tr[i]), t[i]))
-		}
-	case 6:
-		for i, p := range cur {
-			out[i] = subPixels(p, average(left[i], tl[i]))
-		}
-	case 7:
-		for i, p := range cur {
-			out[i] = subPixels(p, average(left[i], t[i]))
-		}
-	case 8:
-		for i, p := range cur {
-			out[i] = subPixels(p, average(tl[i], t[i]))
-		}
-	case 9:
-		for i, p := range cur {
-			out[i] = subPixels(p, average(t[i], tr[i]))
-		}
-	case 10:
-		for i, p := range cur {
-			out[i] = subPixels(p, average(average(left[i], tl[i]), average(t[i], tr[i])))
-		}
-	case 11:
-		for i, p := range cur {
-			out[i] = subPixels(p, selectPixel(left[i], t[i], tl[i]))
-		}
-	case 12:
-		for i, p := range cur {
-			out[i] = subPixels(p, clampedGradient(left[i], t[i], tl[i]))
-		}
-	case 13:
-		for i, p := range cur {
-			out[i] = subPixels(p, clampedHalf(left[i], t[i], tl[i]))
-		}
+	i := 0
+	for ; i+1 < n; i += 2 {
+		p := predictPair(loadPair(left, i), loadPair(t, i), loadPair(tl, i), loadPair(tr, i), mode)
+		r := subPairs(loadPair(cur, i), p)
+		out[i], out[i+1] = uint32(r), uint32(r>>32)
+	}
+	if i < n {
+		p := predictPair(uint64(left[i]), uint64(t[i]), uint64(tl[i]), uint64(tr[i]), mode)
+		out[i] = subPixels(cur[i], uint32(p))
 	}
 }
 
-// predictRowL1 returns the L1 energy of row[from:to] under a predictor mode
-// without writing residuals to memory.
+// predictRowL1 returns the L1 energy of row[from:to] under a predictor mode.
 func predictRowL1(row, top []uint32, from, to, mode int) uint32 {
 	n := to - from
 	cur, left := row[from:to], row[from-1:to-1]
@@ -95,71 +46,18 @@ func predictRowL1(row, top []uint32, from, to, mode int) uint32 {
 	if done == n {
 		return sum
 	}
-	cur, left, t, tl, tr = cur[done:], left[done:], t[done:], tl[done:], tr[done:]
-	addL1 := func(r uint32) {
-		b0 := byte(r)
-		b1 := byte(r >> 8)
-		b2 := byte(r >> 16)
-		b3 := byte(r >> 24)
-		sum += uint32(min(b0, -b0)) + uint32(min(b1, -b1)) + uint32(min(b2, -b2)) + uint32(min(b3, -b3))
-	}
-	switch mode {
-	case 0:
-		for _, p := range cur {
-			addL1(subPixels(p, black))
+	var r [64]uint32
+	for from += done; from < to; from += len(r) {
+		out := r[:min(to-from, len(r))]
+		predictRow(out, row, top, from, from+len(out), mode)
+		energy, i := uint64(0), 0
+		for ; i+1 < len(out); i += 2 {
+			energy += pairEnergy(loadPair(out, i))
 		}
-	case 1:
-		for i, p := range cur {
-			addL1(subPixels(p, left[i]))
+		if i < len(out) {
+			energy += pairEnergy(uint64(out[i]))
 		}
-	case 2:
-		for i, p := range cur {
-			addL1(subPixels(p, t[i]))
-		}
-	case 3:
-		for i, p := range cur {
-			addL1(subPixels(p, tr[i]))
-		}
-	case 4:
-		for i, p := range cur {
-			addL1(subPixels(p, tl[i]))
-		}
-	case 5:
-		for i, p := range cur {
-			addL1(subPixels(p, average(average(left[i], tr[i]), t[i])))
-		}
-	case 6:
-		for i, p := range cur {
-			addL1(subPixels(p, average(left[i], tl[i])))
-		}
-	case 7:
-		for i, p := range cur {
-			addL1(subPixels(p, average(left[i], t[i])))
-		}
-	case 8:
-		for i, p := range cur {
-			addL1(subPixels(p, average(tl[i], t[i])))
-		}
-	case 9:
-		for i, p := range cur {
-			addL1(subPixels(p, average(t[i], tr[i])))
-		}
-	case 10:
-		for i, p := range cur {
-			addL1(subPixels(p, average(average(left[i], tl[i]), average(t[i], tr[i]))))
-		}
-	case 11:
-		for i, p := range cur {
-			addL1(subPixels(p, selectPixel(left[i], t[i], tl[i])))
-		}
-	case 12:
-		for i, p := range cur {
-			addL1(subPixels(p, clampedGradient(left[i], t[i], tl[i])))
-		}
-	case 13:
-		for i, p := range cur {
-			addL1(subPixels(p, clampedHalf(left[i], t[i], tl[i])))
-		}
+		sum += uint32(energy * dsp.Every16 >> 48)
 	}
 	return sum
 }
