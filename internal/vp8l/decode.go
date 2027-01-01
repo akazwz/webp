@@ -390,9 +390,9 @@ func (d *decoder) image(width, height int, isMain bool) (pix []uint32, indices [
 		d.packed = make([]packedCode, numUsed*packedSize)
 	}
 	packedArena := d.packed[:numUsed*packedSize]
-	// With much data, most entries are needed. Filling them all at once is faster
+	// With enough data, most entries are needed. Filling them all at once is faster
 	// then, as it is hard to predict which ones are missing.
-	fillPacked := len(d.r.data)-d.r.pos >= 16*len(packedArena)
+	fillPacked := len(d.r.data)-d.r.pos >= 4*len(packedArena)
 	if !fillPacked {
 		clear(packedArena)
 	}
@@ -959,8 +959,19 @@ func (d *decoder) pixelsWithCache(pix []uint32, done, width, cacheBits, regionBi
 				return errFormat
 			}
 			copyPixels(pix, i, dist, length)
-			if copied < 0 && dist > 1 {
-				copied = i
+			if dist > 1 {
+				repeated := max(length-dist, 0) // need not be added
+				if copied >= 0 && repeated >= 64 {
+					dsp.StoreHashed(cache, pix[copied:i], cacheMul, cacheShift)
+					copied = -1
+				}
+				if copied < 0 {
+					copied = i + repeated
+					if length <= 256 { // the next pixel often comes from the cache
+						dsp.StoreHashed(cache, pix[copied:i+length], cacheMul, cacheShift)
+						copied = -1
+					}
+				}
 			}
 			i += length
 			if !alwaysFill && pos+8 <= dataLen {

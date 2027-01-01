@@ -125,13 +125,17 @@ func quantize2Scalar(coeffs, levels *[2]Block, m *Matrix) (nonZero uint32) {
 }
 
 func quantizeScalar(in, out *Block, m *Matrix) (nonZero uint16) {
+	if *in == (Block{}) { // common in flat areas
+		*out = Block{}
+		return 0
+	}
 	for n, j := range zigzag {
 		j &= 15
 		v := int32(in[j])
 		s := v >> 31
 		mag := uint32((v^s)-s) + uint32(m.Sharpen[j])
 		l := min(int32((mag*uint32(m.IQ[j])+m.Bias[j])>>quantFix), maxLevel)
-		nonZero |= uint16(uint32(-l)>>31) << n
+		nonZero = nonZero>>1 | uint16(uint32(-l)>>16)&0x8000 // without a branch
 		l = (l ^ s) - s
 		in[j] = int16(l * int32(m.Q[j]))
 		out[n] = int16(l)
