@@ -300,7 +300,7 @@ func (g *group) prepare(packed []packedCode) {
 }
 
 // pack finds the longest part of a pixel that is in i, the next pBits bits, which
-// are rootBits or more. Most images need only some of these, and small ones few.
+// are rootBits or more. Small images need only few of these.
 func (g *group) pack(i uint32, sub []uint32, pBits int) packedCode {
 	const rootMask = 1<<rootBits - 1
 	ge := g.green.root[i&rootMask]
@@ -390,7 +390,12 @@ func (d *decoder) image(width, height int, isMain bool) (pix []uint32, indices [
 		d.packed = make([]packedCode, numUsed*packedSize)
 	}
 	packedArena := d.packed[:numUsed*packedSize]
-	clear(packedArena)
+	// With much data, most entries are needed. Filling them all at once is faster
+	// then, as it is hard to predict which ones are missing.
+	fillPacked := len(d.r.data)-d.r.pos >= 16*len(packedArena)
+	if !fillPacked {
+		clear(packedArena)
+	}
 	nextGroup := 0
 	var greens [256]bool // in use
 	for i := range groups {
@@ -423,6 +428,11 @@ func (d *decoder) image(width, height int, isMain bool) (pix []uint32, indices [
 			continue
 		}
 		g.prepare(packedArena[nextGroup*packedSize : (nextGroup+1)*packedSize])
+		if fillPacked {
+			for i := range g.packed {
+				g.packed[i] = g.pack(uint32(i), d.sub, pBits)
+			}
+		}
 		groups[i] = g
 		nextGroup++
 	}
@@ -681,6 +691,12 @@ func (d *decoder) pixelsNoCache(pix []uint32, width, regionBits, pBits int, regi
 			}
 			copyPixels(pix, i, dist, length)
 			i += length
+			if !alwaysFill && pos+8 <= dataLen {
+				// How many bits are left is hard to predict here.
+				bits |= binary.LittleEndian.Uint64(data[pos:]) << (n & 63)
+				pos += int(63-n) >> 3
+				n |= 56
+			}
 		}
 		x += i - start
 		if x >= width {
@@ -947,6 +963,12 @@ func (d *decoder) pixelsWithCache(pix []uint32, done, width, cacheBits, regionBi
 				copied = i
 			}
 			i += length
+			if !alwaysFill && pos+8 <= dataLen {
+				// How many bits are left is hard to predict here.
+				bits |= binary.LittleEndian.Uint64(data[pos:]) << (n & 63)
+				pos += int(63-n) >> 3
+				n |= 56
+			}
 		}
 		x += i - start
 		if x >= width {
