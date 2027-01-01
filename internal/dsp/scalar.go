@@ -131,9 +131,7 @@ func quantizeScalar(in, out *Block, m *Matrix) (nonZero uint16) {
 		s := v >> 31
 		mag := uint32((v^s)-s) + uint32(m.Sharpen[j])
 		l := min(int32((mag*uint32(m.IQ[j])+m.Bias[j])>>quantFix), maxLevel)
-		if l != 0 {
-			nonZero |= 1 << n
-		}
+		nonZero |= uint16(uint32(-l)>>31) << n
 		l = (l ^ s) - s
 		in[j] = int16(l * int32(m.Q[j]))
 		out[n] = int16(l)
@@ -207,25 +205,26 @@ func sse16Scalar(a, b []byte, rows int) int {
 }
 
 func sse4Scalar(a, b []byte, out *[4]int32) {
-	*out = [4]int32{}
-	for y := 0; y < 4; y++ {
-		p, q := a[y*Stride:][:16], b[y*Stride:][:16]
-		for x, v := range p {
-			d := int32(v) - int32(q[x])
-			out[x>>2] += d * d
-		}
+	for x := range out {
+		out[x] = sseBlock(a[4*x:], b[4*x:])
 	}
 }
 
 func sse2Scalar(a, b []byte, out *[2]int32) {
-	*out = [2]int32{}
-	for y := 0; y < 4; y++ {
-		p, q := a[y*Stride:][:8], b[y*Stride:][:8]
-		for x, v := range p {
-			d := int32(v) - int32(q[x])
-			out[x>>2] += d * d
-		}
+	for x := range out {
+		out[x] = sseBlock(a[4*x:], b[4*x:])
 	}
+}
+
+func sseBlock(a, b []byte) (sum int32) {
+	a, b = a[:3*Stride+4], b[:3*Stride+4]
+	for y := 0; y < 4*Stride; y += Stride {
+		p, q := a[y:y+4], b[y:y+4]
+		d0, d1 := int32(p[0])-int32(q[0]), int32(p[1])-int32(q[1])
+		d2, d3 := int32(p[2])-int32(q[2]), int32(p[3])-int32(q[3])
+		sum += d0*d0 + d1*d1 + d2*d2 + d3*d3
+	}
+	return sum
 }
 
 func rgbaToYUV420Scalar(y0, y1, u, v, r0, r1 []byte) bool {
@@ -248,60 +247,18 @@ func rgbaToYUV420Scalar(y0, y1, u, v, r0, r1 []byte) bool {
 	return opaque == 0xff
 }
 
-func absDiff(a, b byte) int32 {
-	d := int32(a) - int32(b)
-	return max(d, -d)
-}
-
-// filterScalar filters eight positions. Samples across the edge are step
-// apart, and positions along it are next apart.
-func filterScalar(p []byte, step, next int, e Edge) {
-	clamp := func(v int32) int32 { return min(max(v, -128), 127) }
-	limit, interior := 2*int32(e.Limit)+1, int32(e.Interior)
-	for i := range 8 {
-		s := p[i*next : i*next+7*step+1]
-		p1, p0, q0, q1 := s[2*step], s[3*step], s[4*step], s[5*step]
-		if 4*absDiff(p0, q0)+absDiff(p1, q1) > limit {
-			continue
-		}
-		p3, p2, q2, q3 := s[0], s[step], s[6*step], s[7*step]
-		dp, dq := absDiff(p1, p0), absDiff(q1, q0)
-		if max(absDiff(p3, p2), absDiff(p2, p1), dp, absDiff(q3, q2), absDiff(q2, q1), dq) > interior {
-			continue
-		}
-		a := 3 * (int32(q0) - int32(p0))
-		steep := max(dp, dq) > int32(e.Variance)
-		if steep || e.Outer {
-			a += clamp(int32(p1) - int32(q1))
-		}
-		a = clamp(a)
-		if e.Outer && !steep {
-			a1, a2, a3 := (27*a+63)>>7, (18*a+63)>>7, (9*a+63)>>7
-			s[step], s[2*step], s[3*step] = clip8(int32(p2)+a3), clip8(int32(p1)+a2), clip8(int32(p0)+a1)
-			s[4*step], s[5*step], s[6*step] = clip8(int32(q0)-a1), clip8(int32(q1)-a2), clip8(int32(q2)-a3)
-			continue
-		}
-		a1, a2 := min(a+4, 127)>>3, min(a+3, 127)>>3
-		s[3*step], s[4*step] = clip8(int32(p0)+a2), clip8(int32(q0)-a1)
-		if !steep {
-			a3 := (a1 + 1) >> 1
-			s[2*step], s[5*step] = clip8(int32(p1)+a3), clip8(int32(q1)-a3)
-		}
-	}
-}
-
 func filterLumaScalar(p []byte, o, stride int, top bool, outer, inner Edge) {
 	for i := 0; i < 12; i += 4 {
-		filterScalar(p[o+i:], 1, stride, inner)
-		filterScalar(p[o+i+8*stride:], 1, stride, inner)
+		filterColumn8(p[o+i:], stride, inner)
+		filterColumn8(p[o+i+8*stride:], stride, inner)
 	}
 	if top {
-		filterScalar(p[o-4*stride:], stride, 1, outer)
-		filterScalar(p[o-4*stride+8:], stride, 1, outer)
+		filterRow8(p[o-4*stride:], stride, outer)
+		filterRow8(p[o-4*stride+8:], stride, outer)
 	}
 	for i := 0; i < 12; i += 4 {
-		filterScalar(p[o+i*stride:], stride, 1, inner)
-		filterScalar(p[o+i*stride+8:], stride, 1, inner)
+		filterRow8(p[o+i*stride:], stride, inner)
+		filterRow8(p[o+i*stride+8:], stride, inner)
 	}
 }
 
