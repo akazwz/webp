@@ -615,10 +615,7 @@ func (e *encoder) tokenize(pix []uint32, width, maxCache int, skipRow, keepMatch
 	}
 	bestCost := float32(0)
 	few := len(pix) / 32
-	if greenLiterals(hTok) {
-		few *= 2
-	}
-	if !best && len(tokens) > len(pix)-few {
+	if !best && len(tokens) > len(pix)-2*few && (len(tokens) > len(pix)-few || greenLiterals(hTok)) {
 		rounds = 0 // hardly any matches to choose from
 	}
 	if rounds > 0 {
