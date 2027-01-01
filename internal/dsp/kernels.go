@@ -44,7 +44,7 @@ func InverseDCT4Fast(pred []byte, in *[4]Block, dst []byte) {
 		inverseDCT4FastSIMD(pred, in, dst)
 		return
 	}
-	inverseDCT4Scalar(pred, in, dst)
+	inverseDCT4FastScalar(pred, in, dst)
 }
 
 // InverseDCT2 adds the inverse transforms of two horizontally adjacent blocks
@@ -231,7 +231,7 @@ func InverseDCT(p []byte, in *Block) {
 		inverseDCTSIMD(p, in)
 		return
 	}
-	inverseDCTScalar(p, in, p)
+	inverseDCTSparse(p, in, p)
 }
 
 // InverseDCTFast is InverseDCT when all input coefficients are known to lie
