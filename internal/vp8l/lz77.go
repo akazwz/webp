@@ -3,6 +3,7 @@ package vp8l
 import (
 	"math"
 	"math/bits"
+	"slices"
 	"sync"
 
 	"github.com/akazwz/webp/internal/par"
@@ -249,34 +250,44 @@ func forEachChunk(n int, f func(chunk, from, to int)) {
 }
 
 func matchLength(a, b []uint32) int {
-	n := len(a)
-	b = b[:n]
+	n := min(len(a), 32)
+	s, t := a[:n], b[:n]
 	i := 0
-	for ; i+8 <= n; i += 8 {
-		if *(*[8]uint32)(a[i:]) != *(*[8]uint32)(b[i:]) {
-			break
-		}
-	}
 	for ; i+4 <= n; i += 4 {
-		if a[i] != b[i] {
+		if s[i] != t[i] {
 			return i
 		}
-		if a[i+1] != b[i+1] {
+		if s[i+1] != t[i+1] {
 			return i + 1
 		}
-		if a[i+2] != b[i+2] {
+		if s[i+2] != t[i+2] {
 			return i + 2
 		}
-		if a[i+3] != b[i+3] {
+		if s[i+3] != t[i+3] {
 			return i + 3
 		}
 	}
+	if i == 32 {
+		return matchLong(a, b[:len(a)])
+	}
 	for ; i < n; i++ {
-		if a[i] != b[i] {
+		if s[i] != t[i] {
 			return i
 		}
 	}
 	return n
+}
+
+// matchLong is matchLength where the first 32 pixels are equal.
+func matchLong(a, b []uint32) int {
+	i := 32
+	for i+32 <= len(a) && *(*[32]uint32)(a[i:]) == *(*[32]uint32)(b[i:]) {
+		i += 32
+	}
+	for i < len(a) && a[i] == b[i] {
+		i++
+	}
+	return i
 }
 
 // findMatches follows up to depth candidates per position. For non-exhaustive
@@ -362,20 +373,18 @@ func findMatches(pix []uint32, width, depth int) *matches {
 	heads := make([]int32, 1<<hashBits) // plus one
 	shift := uint(32 - hashBits)
 	// Matches of two pixels do not pay if only green varies, but there are many.
-	third, varying := uint32(0x2c1b3c6d), uint32(0)
-	for _, p := range pix {
-		varying |= p ^ pix[0]
-	}
-	if varying&^0xff00 != 0 || depth > 24 {
-		third = 0
-	}
+	three := depth <= 24 && !slices.ContainsFunc(pix, func(p uint32) bool { return (p^pix[0])&^0xff00 != 0 })
 	for i := 0; i+1 < n; i++ {
 		p0 := pix[i]
 		if i >= 2 && p0 == pix[i-1] && p0 == pix[i-2] && p0 == pix[i+1] {
 			chain[i] = -1
 			continue
 		}
-		h := (p0*0xc6a4a793 + pix[i+1]*0x5bd1e996 + pix[min(i+2, n-1)]*third) >> shift
+		h := p0*0xc6a4a793 + pix[i+1]*0x5bd1e996
+		if three {
+			h += pix[min(i+2, n-1)] * 0x2c1b3c6d
+		}
+		h >>= shift
 		chain[i] = heads[h] - 1
 		heads[h] = int32(i) + 1
 	}
@@ -646,11 +655,6 @@ func (m *matches) searchLocal(pix []uint32, chain []int32, width, depth, from, t
 			limit = min(limit, 4)
 		}
 		stop := min(longest, niceLength)
-		missLimit := 0
-		if best < 3 {
-			missLimit = 6
-		}
-		probes := 0
 		for rel, k := int(chain[i-chunkBase]), limit; rel >= 0 && k > 0 && best < stop; k-- {
 			if pixLocal[rel+best] == curBest && (best == 0 || pixLocal[rel] == cur0) {
 				if l := 1 + matchLength(cur[1:], pixLocal[rel+1:rel+longest]); l > best {
@@ -660,18 +664,18 @@ func (m *matches) searchLocal(pix []uint32, chain []int32, width, depth, from, t
 					}
 				}
 			}
-			probes++
-			if best >= 32 && k > 4 {
-				k >>= 1
-			} else if missLimit > 0 && probes >= missLimit && best < 3 {
-				break
+			if best >= 32 {
+				if k > 4 {
+					k >>= 1
+				}
+			} else if k <= limit-5 && best < 3 {
+				break // nothing useful in six places
 			}
 			rel = int(chain[rel])
 		}
+		misses++
 		if best >= 4 {
 			misses = 0
-		} else {
-			misses++
 		}
 		mlen[i], mdist[i] = int32(best), int32(bestDist)
 		i--

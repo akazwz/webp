@@ -18,11 +18,11 @@ func predictRow(out, row, top []uint32, from, to, mode int) {
 	// top may extend into the current row, by one pixel.
 	t, tl, tr := top[from:to], top[from-1:to-1], top[from+1:to+1]
 	if done := dsp.PixelResiduals(out, cur, left, t, tl, tr, mode); done > 0 {
-		if done == n {
-			return
+		if done < n { // the last vector overlaps with the one before
+			i := n - 4
+			dsp.PixelResiduals(out[i:], cur[i:], left[i:], t[i:], tl[i:], tr[i:], mode)
 		}
-		out, cur, left, t, tl, tr = out[done:], cur[done:], left[done:], t[done:], tl[done:], tr[done:]
-		n -= done
+		return
 	}
 	cur, left, t, tl, tr = cur[:n], left[:n], t[:n], tl[:n], tr[:n]
 	i := 0
@@ -46,8 +46,22 @@ func predictRowL1(row, top []uint32, from, to, mode int) uint32 {
 	if done == n {
 		return sum
 	}
+	if done > 0 {
+		var r [4]uint32
+		i := n - 4
+		dsp.PixelResiduals(r[:], cur[i:], left[i:], t[i:], tl[i:], tr[i:], mode)
+		for _, p := range r[4-(n-done)&3:] {
+			sum += uint32(pairEnergy(uint64(p)) * dsp.Every16 >> 48)
+		}
+		return sum
+	}
+	return predictWordsL1(row, top, from, to, mode)
+}
+
+// predictWordsL1 is predictRowL1 without SIMD. It needs much more of the stack.
+func predictWordsL1(row, top []uint32, from, to, mode int) (sum uint32) {
 	var r [64]uint32
-	for from += done; from < to; from += len(r) {
+	for ; from < to; from += len(r) {
 		out := r[:min(to-from, len(r))]
 		predictRow(out, row, top, from, from+len(out), mode)
 		energy, i := uint64(0), 0

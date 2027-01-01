@@ -159,46 +159,47 @@ type symbolCount struct {
 // add returns the summary after adding symbols, given in ascending order, to
 // counts, which s summarizes. It leaves counts unchanged.
 func (s summary) add(counts []uint32, symbols []symbolCount, otherTotal uint32) summary {
+	// Variables stay in registers, but the fields of a struct of this size do not.
+	total, peak, used, changes := s.total, s.peak, s.used, s.changes
 	gain := float32(0)
 	before := int32(-1) // the last symbol that is new
 	n := len(counts)
-	if s.total+otherTotal < uint32(len(xlogxTable)) {
+	if total+otherTotal < uint32(len(xlogxTable)) {
 		tbl := &xlogxTable
 		for _, c := range symbols {
 			i := int(c.symbol)
 			old := counts[i]
 			sum := old + c.count
-			s.total += c.count
-			s.peak = max(s.peak, sum)
+			total += c.count
+			peak = max(peak, sum)
 			if old != 0 {
 				gain += tbl[sum&4095] - tbl[old&4095]
 				continue
 			}
 			gain += tbl[sum&4095]
-			s.used++
+			used++
 			if i > 0 && (counts[i-1] != 0 || before == c.symbol-1) {
-				s.changes--
+				changes--
 			} else {
-				s.changes++
+				changes++
 			}
 			if i+1 < n {
 				if counts[i+1] != 0 {
-					s.changes--
+					changes--
 				} else {
-					s.changes++
+					changes++
 				}
 			}
 			before = c.symbol
 		}
-		s.entropy += gain
-		return s
+		return summary{total, peak, s.entropy + gain, used, changes}
 	}
 	for _, c := range symbols {
 		i := int(c.symbol)
 		old := counts[i]
 		sum := old + c.count
-		s.total += c.count
-		s.peak = max(s.peak, sum)
+		total += c.count
+		peak = max(peak, sum)
 		if old != 0 {
 			if sum < uint32(len(xlogxTable)) {
 				gain += xlogxTable[sum] - xlogxTable[old]
@@ -208,25 +209,24 @@ func (s summary) add(counts []uint32, symbols []symbolCount, otherTotal uint32) 
 			continue
 		}
 		gain += xlogx(sum)
-		s.used++
+		used++
 		// Each neighbor without a count makes for another change. Between
 		// other neighbors and this symbol, there no longer is one.
 		if i > 0 && (counts[i-1] != 0 || before == c.symbol-1) {
-			s.changes--
+			changes--
 		} else {
-			s.changes++
+			changes++
 		}
 		if i+1 < n {
 			if counts[i+1] != 0 {
-				s.changes--
+				changes--
 			} else {
-				s.changes++
+				changes++
 			}
 		}
 		before = c.symbol
 	}
-	s.entropy += gain
-	return s
+	return summary{total, peak, s.entropy + gain, used, changes}
 }
 
 // A histogram counts the symbols of the five prefix codes. The green code
@@ -294,21 +294,23 @@ func (h *histogram) updateCost() {
 			}
 		}
 		h.ends[i+1] = int32(len(h.symbols))
-		s := summary{}
+		// Variables stay in registers, but the fields of a struct of this size do not.
+		total, peak, entropy, used, changes := uint32(0), uint32(0), float32(0), int32(0), int32(0)
 		last := int32(-2)
 		for _, c := range h.symbols[start:] {
-			s.total += c.count
-			s.peak = max(s.peak, c.count)
-			s.entropy += xlogx(c.count)
-			s.used++
+			total += c.count
+			peak = max(peak, c.count)
+			entropy += xlogx(c.count)
+			used++
 			if c.symbol != last+1 {
-				s.changes += 2
+				changes += 2
 			}
 			last = c.symbol
 		}
 		if int(last) == len(p)-1 {
-			s.changes-- // nothing follows
+			changes-- // nothing follows
 		}
+		s := summary{total, peak, entropy, used, changes}
 		h.summaries[i] = s
 		h.parts[i] = s.cost()
 		h.cost += h.parts[i]
