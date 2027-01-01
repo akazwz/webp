@@ -65,10 +65,8 @@ func AddGreen(pix []uint32) {
 	if useSIMD {
 		pix = pix[addGreenSIMD(pix):]
 	}
-	const odd = 0x00ff00ff
 	for i, p := range pix {
-		g := p >> 8 & 255
-		pix[i] = p&^odd | (p&odd+(g<<16|g))&odd
+		pix[i] = uint32(addGreen(uint64(p)))
 	}
 }
 
@@ -134,8 +132,11 @@ func StoreRGBA(dst []byte, pix []uint32) {
 		n := storeRGBASIMD(dst, pix)
 		dst, pix = dst[4*n:], pix[n:]
 	}
+	for ; len(pix) >= 2; dst, pix = dst[8:], pix[2:] {
+		binary.LittleEndian.PutUint64(dst, toRGBA(uint64(pix[0])|uint64(pix[1])<<32))
+	}
 	for i, p := range pix {
-		binary.BigEndian.PutUint32(dst[4*i:], p<<8|p>>24)
+		binary.LittleEndian.PutUint32(dst[4*i:], uint32(toRGBA(uint64(p))))
 	}
 }
 
@@ -146,11 +147,24 @@ func AddGreenStoreRGBA(dst []byte, pix []uint32) {
 		n := addGreenStoreRGBASIMD(dst, pix)
 		dst, pix = dst[4*n:], pix[n:]
 	}
-	for i, p := range pix {
-		one := [1]uint32{p}
-		AddGreen(one[:])
-		binary.BigEndian.PutUint32(dst[4*i:], one[0]<<8|one[0]>>24)
+	for ; len(pix) >= 2; dst, pix = dst[8:], pix[2:] {
+		binary.LittleEndian.PutUint64(dst, toRGBA(addGreen(uint64(pix[0])|uint64(pix[1])<<32)))
 	}
+	for i, p := range pix {
+		binary.LittleEndian.PutUint32(dst[4*i:], uint32(toRGBA(addGreen(uint64(p)))))
+	}
+}
+
+// addGreen is AddGreen for two pixels.
+func addGreen(p uint64) uint64 {
+	green := p >> 8 & 0x000000ff000000ff
+	return p&^LowBytes | (p&LowBytes+(green<<16|green))&LowBytes
+}
+
+// toRGBA swaps red and blue of two pixels, for storing them as bytes.
+func toRGBA(p uint64) uint64 {
+	const blue = 0x000000ff000000ff
+	return p&^LowBytes | p>>16&blue | p&blue<<16
 }
 
 // FlatRun returns how many of the first pixels are zero and have only neighbors
