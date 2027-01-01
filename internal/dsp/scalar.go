@@ -90,12 +90,20 @@ func clip8(v int32) byte { return byte(min(max(v, 0), 255)) }
 
 func inverseDCTScalar(pred []byte, in *Block, dst []byte) {
 	var t [16]int32
-	for i := 0; i < 4; i++ {
-		i0, i1, i2, i3 := int32(in[i]), int32(in[4+i]), int32(in[8+i]), int32(in[12+i])
-		a, b := i0+i2, i0-i2
-		c := mulSin(i1) - mulCos(i3)
-		d := mulCos(i1) + mulSin(i3)
-		t[i], t[4+i], t[8+i], t[12+i] = a+d, b+c, b-c, a-d
+	if *(*[8]int16)(in[8:]) == ([8]int16{}) { // as often after quantization
+		for i := 0; i < 4; i++ {
+			a, i1 := int32(in[i]), int32(in[4+i])
+			c, d := mulSin(i1), mulCos(i1)
+			t[i], t[4+i], t[8+i], t[12+i] = a+d, a+c, a-c, a-d
+		}
+	} else {
+		for i := 0; i < 4; i++ {
+			i0, i1, i2, i3 := int32(in[i]), int32(in[4+i]), int32(in[8+i]), int32(in[12+i])
+			a, b := i0+i2, i0-i2
+			c := mulSin(i1) - mulCos(i3)
+			d := mulCos(i1) + mulSin(i3)
+			t[i], t[4+i], t[8+i], t[12+i] = a+d, b+c, b-c, a-d
+		}
 	}
 	for i := 0; i < 4; i++ {
 		r := t[4*i:][:4]
@@ -234,10 +242,11 @@ func abs(v int32) int32 {
 func sse16Scalar(a, b []byte, rows int) int {
 	sum := 0
 	for y := 0; y < rows; y++ {
-		p, q := a[y*Stride:][:16], b[y*Stride:][:16]
-		for x, v := range p {
-			d := int(v) - int(q[x])
-			sum += d * d
+		p, q := (*[16]byte)(a[y*Stride:]), (*[16]byte)(b[y*Stride:])
+		for x := 0; x < 16; x += 4 {
+			d0, d1 := int(p[x])-int(q[x]), int(p[x+1])-int(q[x+1])
+			d2, d3 := int(p[x+2])-int(q[x+2]), int(p[x+3])-int(q[x+3])
+			sum += d0*d0 + d1*d1 + d2*d2 + d3*d3
 		}
 	}
 	return sum

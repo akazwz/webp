@@ -1,5 +1,7 @@
 package dsp
 
+import "encoding/binary"
+
 // The modes of 4x4 blocks, in the order of the VP8 format.
 const (
 	modeDC = iota
@@ -21,16 +23,22 @@ const (
 type smoother [32]uint8
 
 func (s *smoother) init(b *[16]byte) {
-	for i := range 11 {
-		x, y, z := uint(b[i]), uint(b[i+1]), uint(b[i+2])
-		s[i] = uint8((x + y + 1) >> 1)
-		s[12+i] = uint8((x + 2*y + z + 2) >> 2)
+	// Eight at a time, some of them twice.
+	for _, i := range [2]int{0, 4} {
+		x, y := binary.LittleEndian.Uint64(b[i:]), binary.LittleEndian.Uint64(b[i+1:])
+		binary.LittleEndian.PutUint64(s[i:], averageUp(x, y))
 	}
-	s[11] = uint8((uint(b[11]) + uint(b[12]) + 1) >> 1)
+	for _, i := range [2]int{0, 3} {
+		x, y, z := binary.LittleEndian.Uint64(b[i:]), binary.LittleEndian.Uint64(b[i+1:]), binary.LittleEndian.Uint64(b[i+2:])
+		binary.LittleEndian.PutUint64(s[12+i:], averageUp(y, x&z+(x^z)>>1&^highBits))
+	}
 	s[23] = uint8((uint(b[1]) + 3*uint(b[0]) + 2) >> 2)
 	s[24] = uint8((uint(b[11]) + 3*uint(b[12]) + 2) >> 2)
 	s[25] = b[0]
 }
+
+// averageUp returns the averages of bytes, rounded up.
+func averageUp(a, b uint64) uint64 { return (a | b) - (a^b)>>1&^highBits }
 
 // smootherIndex lists the elements of a smoother that make up each mode.
 var smootherIndex = [numModes][16]uint8{
@@ -66,11 +74,43 @@ func predict4Scalar(dst []byte, b *[16]byte, s *smoother, mode int) {
 			row[2], row[3] = clip8(int32(b[7])+d), clip8(int32(b[8])+d)
 		}
 	default:
-		index := &smootherIndex[mode]
-		for y := range 4 {
-			row, i := dst[y*Stride:][:4], index[4*y:][:4]
-			row[0], row[1], row[2], row[3] = s[i[0]&31], s[i[1]&31], s[i[2]&31], s[i[3]&31]
+		// The rows of smootherIndex, which are mostly contiguous.
+		at := func(i int) uint32 { return binary.LittleEndian.Uint32(s[i:]) }
+		var r0, r1, r2, r3 uint32
+		switch mode {
+		case modeV:
+			r0 = at(16)
+			r1, r2, r3 = r0, r0, r0
+		case modeH:
+			const all = 0x01010101
+			r0, r1, r2, r3 = uint32(s[14])*all, uint32(s[13])*all, uint32(s[12])*all, uint32(s[23])*all
+		case modeRD:
+			r0, r1, r2, r3 = at(15), at(14), at(13), at(12)
+		case modeVR:
+			r0, r1 = at(4), at(15)
+			r2, r3 = r0<<8|uint32(s[14]), r1<<8|uint32(s[13])
+		case modeLD:
+			r0, r1, r2, r3 = at(17), at(18), at(19), at(20)&0xffffff|uint32(s[24])<<24
+		case modeVL:
+			r0, r1 = at(5), at(17)
+			r2, r3 = r0>>8|uint32(s[21])<<24, r1>>8|uint32(s[22])<<24
+		case modeHD:
+			// Each row is the one below, moved by two.
+			r0 = at(15)<<8 | uint32(s[3])
+			r1 = r0<<16 | uint32(s[2]) | uint32(s[14])<<8
+			r2 = r1<<16 | uint32(s[1]) | uint32(s[13])<<8
+			r3 = r2<<16 | uint32(s[0]) | uint32(s[12])<<8
+		case modeHU:
+			r0 = uint32(s[2]) | uint32(s[13])<<8 | uint32(s[1])<<16 | uint32(s[12])<<24
+			r1 = r0>>16 | uint32(s[0])<<16 | uint32(s[23])<<24
+			r3 = uint32(s[25]) * 0x01010101
+			r2 = r1>>16 | r3<<16
 		}
+		_ = dst[3*Stride+3]
+		binary.LittleEndian.PutUint32(dst, r0)
+		binary.LittleEndian.PutUint32(dst[Stride:], r1)
+		binary.LittleEndian.PutUint32(dst[2*Stride:], r2)
+		binary.LittleEndian.PutUint32(dst[3*Stride:], r3)
 	}
 }
 
