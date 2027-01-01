@@ -11,6 +11,11 @@ func loadPair(s []uint32, i int) uint64 {
 	return uint64(s[0]) | uint64(s[1])<<32
 }
 
+func storePair(s []uint32, i int, v uint64) {
+	s = s[i : i+2]
+	s[0], s[1] = uint32(v), uint32(v>>32)
+}
+
 func subPairs(a, b uint64) uint64 {
 	return (a | highBits2) - b&^highBits2 ^ (a^^b)&highBits2
 }
@@ -62,7 +67,7 @@ func pairEnergy(r uint64) uint64 {
 	return a&dsp.LowBytes + a>>8&dsp.LowBytes
 }
 
-// predictPair returns what a predictor mode predicts for two pixels.
+// predictPair returns what a predictor mode predicts for two pixels, or for one.
 func predictPair(left, top, topLeft, topRight uint64, mode int) uint64 {
 	switch mode {
 	case 1:
