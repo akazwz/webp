@@ -107,9 +107,8 @@ func (t *levelCosts) cost(level int) int {
 }
 
 // blockCost returns the cost of coding the levels from position first on, given
-// the mask of the ones that are not zero. It may stop at a partial sum once that
-// exceeds limit.
-func (e *mbEncoder) blockCost(typ, first, ctx int, levels *block, nonZero uint16, limit int) int {
+// the mask of the ones that are not zero.
+func (e *mbEncoder) blockCost(typ, first, ctx int, levels *block, nonZero uint16) int {
 	costs := &e.byPos[typ]
 	rem := nonZero &^ uint16((1<<uint(first))-1)
 	if rem == 0 {
@@ -123,53 +122,10 @@ func (e *mbEncoder) blockCost(typ, first, ctx int, levels *block, nonZero uint16
 	pos := first
 	for {
 		n := bits.TrailingZeros16(rem)
-		if n > pos {
-			cost += int(costs[pos&15][ctx].level[0]) + int(zp[n]-zp[pos+1])
-			ctx = 0
-		}
-		v := int(levels[n&15])
-		sign := v >> 31
-		v = (v ^ sign) - sign
-		table := &costs[n&15][ctx]
-		if v <= maxDirectLevel {
-			cost += int(table.level[v])
-		} else {
-			cost += table.largeCost(v)
-		}
-		ctx = min(v, 2)
-		rem &= rem - 1
-		pos = n + 1
-		if rem == 0 {
-			if pos < 16 {
-				cost += int(costs[pos][ctx].eob)
-			}
-			return cost
-		}
-		if cost > limit {
-			return cost
-		}
-	}
-}
-
-// blockCostFull is blockCost without an early-exit limit.
-func (e *mbEncoder) blockCostFull(typ, first, ctx int, levels *block, nonZero uint16) int {
-	costs := &e.byPos[typ]
-	rem := nonZero &^ uint16((1<<uint(first))-1)
-	if rem == 0 {
-		return int(costs[first&15][ctx].eob)
-	}
-	cost := 0
-	if ctx == 0 {
-		cost = int(costs[first&15][0].notEob)
-	}
-	zp := &e.zeroPrefix[typ]
-	pos := first
-	for {
-		n := bits.TrailingZeros16(rem)
-		if n > pos {
-			cost += int(costs[pos&15][ctx].level[0]) + int(zp[n]-zp[pos+1])
-			ctx = 0
-		}
+		// Whether there are zeros before this level is hard to predict.
+		zeros := (pos - n) >> (bits.UintSize - 1)
+		cost += (int(costs[pos&15][ctx].level[0]) + int(zp[n]-zp[pos&15+1])) & zeros
+		ctx &^= zeros
 		v := int(levels[n&15])
 		sign := v >> 31
 		v = (v ^ sign) - sign

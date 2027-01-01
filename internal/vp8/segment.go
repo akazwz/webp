@@ -36,21 +36,20 @@ var sharpening = [16]uint32{0, 30, 60, 90, 30, 60, 90, 90, 60, 90, 90, 90, 90, 9
 
 // setMatrix fills m and returns the average quantizer step.
 func setMatrix(m *dsp.Matrix, dc, ac uint16, kind int) int64 {
-	sum := 0
-	for i := range m.Q {
-		q, bias := ac, quantBias[kind][1]
-		if i == 0 {
-			q, bias = dc, quantBias[kind][0]
-		}
-		m.Q[i] = q
-		m.IQ[i] = uint16((1 << 17) / uint32(q))
-		m.Bias[i] = bias << 9
-		m.Sharpen[i] = 0
+	// Only the first coefficient differs, so dividing twice is enough.
+	set := func(i int, q, iq uint16, bias uint32) {
+		m.Q[i], m.IQ[i], m.Bias[i], m.Sharpen[i] = q, iq, bias<<9, 0
 		if kind == 0 {
 			m.Sharpen[i] = uint16(sharpening[i] * uint32(q) >> 11)
 		}
-		sum += int(q)
 	}
+	set(0, dc, uint16((1<<17)/uint32(dc)), quantBias[kind][0])
+	iq := uint16((1 << 17) / uint32(ac))
+	for i := 1; i < len(m.Q); i++ {
+		set(i, ac, iq, quantBias[kind][1])
+	}
+	sum := int(dc) + 15*int(ac)
+	m.SetZero()
 	return int64(sum+8) >> 4
 }
 

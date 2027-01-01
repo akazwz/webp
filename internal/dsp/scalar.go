@@ -127,23 +127,35 @@ func quantize2Scalar(coeffs, levels *[2]Block, m *Matrix) (nonZero uint32) {
 }
 
 func quantizeScalar(in, out *Block, m *Matrix) (nonZero uint16) {
-	if *in == (Block{}) { // common in flat areas
-		*out = Block{}
-		return 0
-	}
-	for n, j := range zigzag {
-		j &= 15
-		v := int32(in[j])
-		s := v >> 31
-		mag := uint32((v^s)-s) + uint32(m.Sharpen[j])
-		l := min(int32((mag*uint32(m.IQ[j])+m.Bias[j])>>quantFix), maxLevel)
-		nonZero = nonZero>>1 | uint16(uint32(-l)>>16)&0x8000 // without a branch
-		l = (l ^ s) - s
-		in[j] = int16(l * int32(m.Q[j]))
-		out[n] = int16(l)
+	*out = Block{}
+	for y := 0; y < 16; y += 4 {
+		row := (*[4]int16)(in[y:])
+		// Often all four become zero.
+		v := uint64(uint16(row[0])) | uint64(uint16(row[1]))<<16 | uint64(uint16(row[2]))<<32 | uint64(uint16(row[3]))<<48
+		negative := v >> 15 & Every16
+		v = (v ^ negative*0xffff) + negative
+		if (v+0x7fff*Every16-m.Zero[y>>2])&Bias == 0 {
+			*row = [4]int16{}
+			continue
+		}
+		for x := range row {
+			j := (y + x) & 15
+			v := int32(row[x])
+			s := v >> 31
+			mag := uint32((v^s)-s) + uint32(m.Sharpen[j])
+			l := min(int32((mag*uint32(m.IQ[j])+m.Bias[j])>>quantFix), maxLevel)
+			n := position[j] & 15
+			nonZero |= uint16(uint32(-l)>>31) << n // without a branch
+			l = (l ^ s) - s
+			row[x] = int16(l * int32(m.Q[j]))
+			out[n] = int16(l)
+		}
 	}
 	return nonZero
 }
+
+// position is the inverse of zigzag.
+var position = [16]uint8{0, 1, 5, 6, 2, 4, 7, 12, 3, 8, 11, 13, 9, 10, 14, 15}
 
 func texture4Scalar(p []byte, out *[4]int32) {
 	for b := range out {
